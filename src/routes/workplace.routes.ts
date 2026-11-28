@@ -1,0 +1,24 @@
+import { Router } from 'express';
+import * as controller from '../controllers/workplace.controller.js';
+import { requireAuth, requireEmployee, requireRole } from '../middleware/auth.js';
+
+export const workplaceRouter = Router();
+workplaceRouter.use(requireAuth);
+workplaceRouter.get('/cases', controller.getCases);
+workplaceRouter.post('/cases', requireEmployee, controller.postCases);
+workplaceRouter.get('/cases/:id', controller.getCasesById);
+workplaceRouter.post('/cases/:id/notes', controller.postCasesByIdNotes);
+workplaceRouter.post('/cases/:id/status', controller.postCasesByIdStatus);
+workplaceRouter.get('/assets', controller.getAssets);
+workplaceRouter.post('/assets', requireRole('hr'), controller.postAssets);
+workplaceRouter.post('/assets/:id/:action', requireRole('hr'), controller.postAssetsByIdByAction);
+workplaceRouter.get('/exits', controller.getExits);
+workplaceRouter.get('/exits/:id', controller.getExitsById);
+workplaceRouter.post('/exits/resign', requireEmployee, controller.postExitsResign);
+workplaceRouter.post('/exits', requireRole('hr'), controller.postExits);
+workplaceRouter.post('/exits/:id/decide', controller.postExitsByIdDecide);
+workplaceRouter.post('/exits/:id/withdraw', requireEmployee, controller.postExitsByIdWithdraw);
+workplaceRouter.patch('/exits/:id', requireRole('hr'), controller.patchExitsById);
+workplaceRouter.post('/exits/:id/tasks/:key', controller.postExitsByIdTasksByKey);
+workplaceRouter.get('/exits/:id/settlement', requireRole('hr'), controller.getExitsByIdSettlement);
+workplaceRouter.post('/exits/:id/settle', requireRole('hr'), controller.postExitsByIdSettle);

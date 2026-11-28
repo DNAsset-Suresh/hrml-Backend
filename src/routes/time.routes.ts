@@ -1,0 +1,25 @@
+import { Router } from 'express';
+import * as controller from '../controllers/time.controller.js';
+import { requireAuth, requireEmployee, requireRole } from '../middleware/auth.js';
+
+export const timeRouter = Router();
+timeRouter.use(requireAuth);
+timeRouter.post('/attendance/punch-in', requireEmployee, controller.postAttendancePunchIn);
+timeRouter.post('/attendance/punch-out', requireEmployee, controller.postAttendancePunchOut);
+timeRouter.get('/attendance/today', requireEmployee, controller.getAttendanceToday);
+timeRouter.get('/attendance/register', controller.getAttendanceRegister);
+timeRouter.get('/attendance/daily', controller.getAttendanceDaily);
+timeRouter.put('/attendance/:employeeId/:date', requireRole('hr'), controller.putAttendanceByEmployeeIdByDate);
+timeRouter.post('/attendance/corrections', requireEmployee, controller.postAttendanceCorrections);
+timeRouter.get('/attendance/corrections', controller.getAttendanceCorrections);
+timeRouter.post('/attendance/corrections/:id/:decision', controller.postAttendanceCorrectionsByIdByDecision);
+timeRouter.get('/leave/balances', controller.getLeaveBalances);
+timeRouter.get('/leave', controller.getLeave);
+timeRouter.post('/leave', requireEmployee, controller.postLeave);
+timeRouter.post('/leave/:id/approve', controller.postLeaveByIdApprove);
+timeRouter.post('/leave/:id/reject', controller.postLeaveByIdReject);
+timeRouter.post('/leave/:id/cancel', controller.postLeaveByIdCancel);
+timeRouter.get('/leave/calendar', controller.getLeaveCalendar);
+timeRouter.get('/holidays', controller.getHolidays);
+timeRouter.post('/holidays', requireRole('hr'), controller.postHolidays);
+timeRouter.delete('/holidays/:id', requireRole('hr'), controller.deleteHolidaysById);

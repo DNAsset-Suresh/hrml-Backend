@@ -1,0 +1,28 @@
+import { Router } from 'express';
+import * as controller from '../controllers/talent.controller.js';
+import { requireAuth, requireRole } from '../middleware/auth.js';
+
+export const talentRouter = Router();
+talentRouter.use(requireAuth);
+talentRouter.get('/workforce', requireRole('hr'), controller.getWorkforce);
+talentRouter.put('/workforce/:dept', requireRole('hr'), controller.putWorkforceByDept);
+talentRouter.get('/requisitions', requireRole('hr'), controller.getRequisitions);
+talentRouter.post('/requisitions', requireRole('hr'), controller.postRequisitions);
+talentRouter.patch('/requisitions/:id', requireRole('hr'), controller.patchRequisitionsById);
+talentRouter.get('/candidates', requireRole('hr'), controller.getCandidates);
+talentRouter.post('/candidates', requireRole('hr'), controller.postCandidates);
+talentRouter.post('/candidates/:id/stage', requireRole('hr'), controller.postCandidatesByIdStage);
+talentRouter.patch('/candidates/:id', requireRole('hr'), controller.patchCandidatesById);
+talentRouter.post('/candidates/:id/hire', requireRole('hr'), controller.postCandidatesByIdHire);
+talentRouter.get('/offers/templates', requireRole('hr'), controller.getOffersTemplates);
+talentRouter.get('/offers', requireRole('hr'), controller.getOffers);
+talentRouter.post('/offers', requireRole('hr'), controller.postOffers);
+talentRouter.post('/offers/:id/versions', requireRole('hr'), controller.postOffersByIdVersions);
+talentRouter.post('/offers/:id/polish', requireRole('hr'), controller.postOffersByIdPolish);
+talentRouter.post('/offers/:id/send-email', requireRole('hr'), controller.postOffersByIdSendEmail);
+talentRouter.get('/offers/:id/pdf', requireRole('hr'), controller.getOffersByIdPdf);
+talentRouter.post('/offers/:id/status', requireRole('hr'), controller.postOffersByIdStatus);
+talentRouter.get('/onboarding', controller.getOnboarding);
+talentRouter.post('/onboarding/:id/tasks/:taskId', controller.postOnboardingByIdTasksByTaskId);
+talentRouter.post('/onboarding/:id/tasks', requireRole('hr'), controller.postOnboardingByIdTasks);
+talentRouter.patch('/onboarding/:id/tasks/:taskId', requireRole('hr'), controller.patchOnboardingByIdTasksByTaskId);

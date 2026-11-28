@@ -1,0 +1,22 @@
+import { Router } from 'express';
+import * as controller from '../controllers/payroll.controller.js';
+import { requireAuth, requireEmployee, requireRole } from '../middleware/auth.js';
+
+export const payrollRouter = Router();
+payrollRouter.use(requireAuth);
+payrollRouter.get('/runs', requireRole('hr'), controller.getRuns);
+payrollRouter.post('/runs', requireRole('hr'), controller.postRuns);
+payrollRouter.get('/runs/:id', requireRole('hr'), controller.getRunsById);
+payrollRouter.post('/runs/:id/recalculate', requireRole('hr'), controller.postRunsByIdRecalculate);
+payrollRouter.post('/runs/:id/lock', requireRole('hr'), controller.postRunsByIdLock);
+payrollRouter.delete('/runs/:id', requireRole('hr'), controller.deleteRunsById);
+payrollRouter.get('/adjustments', requireRole('hr'), controller.getAdjustments);
+payrollRouter.post('/adjustments', requireRole('hr'), controller.postAdjustments);
+payrollRouter.post('/adjustments/:id/cancel', requireRole('hr'), controller.postAdjustmentsByIdCancel);
+payrollRouter.get('/payslips', requireEmployee, controller.getPayslips);
+payrollRouter.get('/payslips/:lineId', controller.getPayslipsByLineId);
+payrollRouter.get('/rules', requireRole('hr'), controller.getRules);
+payrollRouter.post('/rules', requireRole('hr'), controller.postRules);
+payrollRouter.get('/compliance', requireRole('hr'), controller.getCompliance);
+payrollRouter.post('/compliance/:period/:kind/filed', requireRole('hr'), controller.postComplianceByPeriodByKindFiled);
+payrollRouter.get('/compliance/:period/export/:kind', requireRole('hr'), controller.getComplianceByPeriodExportByKind);

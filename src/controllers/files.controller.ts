@@ -1,0 +1,54 @@
+import type { RequestHandler } from 'express';
+import crypto from 'node:crypto';
+import { ctx } from '../middleware/context.js';
+import { StoredFile } from '../models/index.js';
+import { isHR } from '../services/access.js';
+import { audit } from '../services/audit.js';
+import { canDownload, FILE_TYPES, MAX_FILE_BYTES } from '../services/files.js';
+import { headObject, signedDownload, signedUpload, storageEnabled } from '../services/storage.js';
+import { badRequest, forbidden, notFound } from '../utils/errors.js';
+import { objectId, parse, reqStr, z } from '../validators/common.js';
+
+/** GET /api/v1/files/status */
+export const getStatus: RequestHandler = (_req, res) => {
+  res.json({ enabled: storageEnabled(), maxBytes: MAX_FILE_BYTES, types: FILE_TYPES });
+};
+
+/** POST /api/v1/files/upload-url */
+export const postUploadUrl: RequestHandler = async (req, res) => {
+  const c = ctx(req);
+  const b = parse(z.object({ purpose: z.enum(['receipt', 'resume', 'document', 'case', 'logo']), filename: reqStr(150), contentType: z.string().max(100), size: z.number().int().min(1).max(MAX_FILE_BYTES, 'Files must be 5 MB or smaller.') }), req.body);
+  if (!FILE_TYPES[b.purpose].includes(b.contentType)) throw badRequest(`This file type is not allowed. Allowed: ${FILE_TYPES[b.purpose].join(', ')}`);
+  if ((b.purpose === 'resume' || b.purpose === 'logo') && !isHR(c)) throw forbidden();
+  if (!c.employeeId && ['receipt', 'case', 'document'].includes(b.purpose)) throw forbidden();
+  const ext = b.filename.includes('.') ? b.filename.split('.').pop()!.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 5) : 'bin';
+  const key = `${b.purpose}/${new Date().toISOString().slice(0, 7)}/${crypto.randomUUID()}.${ext}`;
+  const url = await signedUpload(key, b.contentType, b.size); // throws 503 when storage is not configured
+  const f = await StoredFile.create({ key, purpose: b.purpose, filename: b.filename, contentType: b.contentType, size: b.size, uploadedBy: c.userId, ownerEmployeeId: c.employeeId ?? undefined, status: 'pending' });
+  res.status(201).json({ fileId: String(f._id), uploadUrl: url, method: 'PUT', headers: { 'Content-Type': b.contentType } });
+};
+
+/** Confirms the object really exists with the declared size/type before it can be attached.
+ * POST /api/v1/files/:id/complete
+ */
+export const postByIdComplete: RequestHandler = async (req, res) => {
+  const c = ctx(req);
+  const f = await StoredFile.findById(parse(objectId, req.params.id));
+  if (!f || String(f.uploadedBy) !== String(c.userId)) throw notFound('File');
+  const h = await headObject(f.key).catch(() => null);
+  if (!h) throw badRequest('Upload not found in storage. Please try again.');
+  if (h.size !== f.size || (h.contentType && h.contentType !== f.contentType)) throw badRequest('Uploaded file does not match what was declared.');
+  f.status = 'uploaded';
+  await f.save();
+  res.json({ fileId: String(f._id), filename: f.filename, size: f.size });
+};
+
+/** GET /api/v1/files/:id/download */
+export const getByIdDownload: RequestHandler = async (req, res) => {
+  const c = ctx(req);
+  const f = await StoredFile.findById(parse(objectId, req.params.id)).lean();
+  if (!f || f.status !== 'uploaded' || !(await canDownload(c, f))) throw notFound('File');
+  const url = await signedDownload(f.key, f.filename);
+  if (f.purpose !== 'logo') await audit(req, 'File downloaded', 'StoredFile', f._id, { purpose: f.purpose });
+  res.json({ url, expiresInSeconds: 120 });
+};
