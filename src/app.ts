@@ -31,6 +31,9 @@ export function createApp() {
   app.use(express.json({ limit: '25mb' }));
   app.use(cookieParser());
   app.use(accessLog);
+  app.get('/', (_req, res) => {
+    res.json({ status: 'ok', service: 'dnasset-hrms', time: new Date().toISOString() });
+  });
   app.use('/api', healthRouter);
   // Everything below needs the database.
   app.use('/api', async (_req, _res, next) => {
@@ -43,7 +46,7 @@ export function createApp() {
     }
   });
   app.use('/api/v1', loadSession, csrf, apiRouter);
-  app.use('/api', notFoundApi);
+  app.use(notFoundApi);
   app.use(errorHandler);
   return app;
 }
