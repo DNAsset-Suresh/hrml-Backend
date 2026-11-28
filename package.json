@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
+  "main": "src/app.ts",
   "description": "DNAsset HRMS API: Express + TypeScript + MongoDB (Mongoose)",
   "scripts": {
     "build": "tsc -p tsconfig.json --noEmit",
