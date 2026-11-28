@@ -1,6 +1,5 @@
 import ExcelJS from 'exceljs';
 import { PDFDocument, rgb, StandardFonts } from 'pdf-lib';
-import { PDFParse } from 'pdf-parse';
 import type { Request } from 'express';
 import { isDateOnly, todayIST, diffDays } from '../utils/dates.js';
 import { badRequest } from '../utils/errors.js';
@@ -189,6 +188,7 @@ export async function parsePdfContent(buffer: Buffer, filename = 'data.pdf'): Pr
   let totalRows = 0;
 
   try {
+    const { PDFParse } = await import('pdf-parse');
     const pdfParser = new (PDFParse as any)({ data: buffer });
     await pdfParser.load();
 
