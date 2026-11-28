@@ -19,6 +19,14 @@ export async function hashPassword(pw: string): Promise<string> {
 
 export async function verifyPassword(stored: string, pw: string): Promise<boolean> {
   try {
+    if (stored.startsWith('$argon2')) {
+      try {
+        const { verify } = await import('@node-rs/argon2');
+        return await verify(stored, pw);
+      } catch {
+        return false;
+      }
+    }
     const parts = stored.split('$');
     if (parts[0] !== 'scrypt' || parts.length !== 4) return false;
     const [, nStr, salt, hash] = parts;
@@ -85,6 +93,9 @@ export async function login(emailRaw: string, password: string, meta: { ip?: str
   }
   await LoginThrottle.deleteOne({ key: keys[0] });
   user.lastLoginAt = new Date();
+  if (user.passwordHash?.startsWith('$argon2')) {
+    user.passwordHash = await hashPassword(String(password || ''));
+  }
   await user.save();
   return { user, ...(await createSession(user._id, meta)) };
 }
