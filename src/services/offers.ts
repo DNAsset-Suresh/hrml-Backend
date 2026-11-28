@@ -1,4 +1,4 @@
-import Anthropic from '@anthropic-ai/sdk';
+import { Anthropic } from '@anthropic-ai/sdk';
 import { loadEnv } from '../config/env.js';
 import { amountInWords, formatINR } from '../utils/money.js';
 import { structureFor, rulesFor } from './statutory.js';
@@ -77,7 +77,8 @@ export function requiredFacts(f: OfferFacts) {
 export async function polishWithAI(body: string, f: OfferFacts) {
   const env = loadEnv();
   if (!env.anthropic) throw unavailable('AI polishing is not configured (ANTHROPIC_API_KEY is not set). The template letter is ready to use as is.');
-  const client = new Anthropic({ apiKey: env.anthropic.apiKey, timeout: 60_000, maxRetries: 1 });
+  const AnthropicClient: any = Anthropic || (Anthropic as any).default;
+  const client = new AnthropicClient({ apiKey: env.anthropic.apiKey, timeout: 60_000, maxRetries: 1 });
   const annexIdx = body.indexOf('Annexure A');
   const letter = annexIdx > 0 ? body.slice(0, annexIdx) : body;
   const annex = annexIdx > 0 ? body.slice(annexIdx) : '';
