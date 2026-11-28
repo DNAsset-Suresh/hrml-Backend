@@ -12,7 +12,7 @@ const SCRYPT_N = 65536; // 2^16 — OWASP-recommended cost
 export async function hashPassword(pw: string): Promise<string> {
   const salt = crypto.randomBytes(16).toString('hex');
   const derived = await new Promise<Buffer>((resolve, reject) =>
-    crypto.scrypt(pw, salt, 64, { N: SCRYPT_N, r: 8, p: 1 }, (err, key) => (err ? reject(err) : resolve(key))),
+    crypto.scrypt(pw, salt, 64, { N: SCRYPT_N, r: 8, p: 1, maxmem: 128 * 1024 * 1024 }, (err, key) => (err ? reject(err) : resolve(key))),
   );
   return `scrypt$${SCRYPT_N}$${salt}$${derived.toString('hex')}`;
 }
@@ -24,7 +24,7 @@ export async function verifyPassword(stored: string, pw: string): Promise<boolea
     const [, nStr, salt, hash] = parts;
     const N = parseInt(nStr, 10);
     const derived = await new Promise<Buffer>((resolve, reject) =>
-      crypto.scrypt(pw, salt, 64, { N, r: 8, p: 1 }, (err, key) => (err ? reject(err) : resolve(key))),
+      crypto.scrypt(pw, salt, 64, { N, r: 8, p: 1, maxmem: 128 * 1024 * 1024 }, (err, key) => (err ? reject(err) : resolve(key))),
     );
     const target = Buffer.from(hash, 'hex');
     if (derived.length !== target.length) return false;
