@@ -31,9 +31,12 @@ export function createApp() {
   app.use(express.json({ limit: '25mb' }));
   app.use(cookieParser());
   app.use(accessLog);
-  app.get('/', (_req, res) => {
+  const sendOk = (_req: express.Request, res: express.Response) => {
     res.json({ status: 'ok', service: 'dnasset-hrms', time: new Date().toISOString() });
-  });
+  };
+  app.get('/', sendOk);
+  app.get('/api', sendOk);
+  app.get('/health', sendOk);
   app.use('/api', healthRouter);
   // Everything below needs the database.
   app.use('/api', async (_req, _res, next) => {

@@ -61,6 +61,9 @@ export function errorHandler(err: unknown, req: Request, res: Response, _next: N
     status = 503;
     body = { code: 'DB_UNAVAILABLE', message: 'The database is not reachable right now.' };
   }
-  if (status >= 500) log('error', 'unhandled', { id: req.id, path: req.path, name: (err as any)?.name, message: status === 503 ? body.message : (err as any)?.message });
+  if (status >= 500) {
+    console.error('SERVER ERROR STACK:', (err as any)?.stack);
+    log('error', 'unhandled', { id: req.id, path: req.path, name: (err as any)?.name, message: status === 503 ? body.message : (err as any)?.message });
+  }
   res.status(status).json({ error: { ...body, requestId: req.id } });
 }
