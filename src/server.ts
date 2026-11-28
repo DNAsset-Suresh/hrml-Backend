@@ -22,7 +22,7 @@ try {
   const server = express();
   server.disable('x-powered-by');
   if (fs.existsSync(path.join(frontendDist, 'index.html'))) {
-    const page = helmet({
+    const page = (helmet as any)({
       contentSecurityPolicy: {
         directives: {
           defaultSrc: ["'self'"],

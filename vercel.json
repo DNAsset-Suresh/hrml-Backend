@@ -1,0 +1,12 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "rewrites": [
+    { "source": "/(.*)", "destination": "/src/app.ts" }
+  ],
+  "functions": {
+    "src/app.ts": {
+      "maxDuration": 30,
+      "includeFiles": "node_modules/@node-rs/**"
+    }
+  }
+}

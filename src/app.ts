@@ -19,7 +19,7 @@ export function createApp() {
   app.set('trust proxy', 1);
   app.use(requestId);
   app.use(
-    helmet({
+    (helmet as any)({
       contentSecurityPolicy: { directives: { defaultSrc: ["'none'"], frameAncestors: ["'none'"] } },
       crossOriginResourcePolicy: { policy: 'same-origin' },
     }),
@@ -47,3 +47,6 @@ export function createApp() {
   app.use(errorHandler);
   return app;
 }
+
+const defaultApp = createApp();
+export default defaultApp;
