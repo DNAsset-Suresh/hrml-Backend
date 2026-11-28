@@ -36,6 +36,7 @@ export function createApp() {
   };
   app.get('/', sendOk);
   app.get('/api', sendOk);
+  app.get('/api/index', sendOk);
   app.get('/health', sendOk);
   app.use('/api', healthRouter);
   // Everything below needs the database.
