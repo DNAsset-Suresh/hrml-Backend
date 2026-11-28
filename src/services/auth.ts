@@ -1,15 +1,38 @@
 import crypto from 'node:crypto';
-import { hash, verify } from '@node-rs/argon2';
 import type { Types } from 'mongoose';
 import { LoginThrottle, Session, User } from '../models/index.js';
 import { hashToken } from '../middleware/auth.js';
 import { loadEnv } from '../config/env.js';
 import { badRequest, tooMany, unauthorized } from '../utils/errors.js';
 
-// Argon2id with OWASP-recommended minimums (19 MiB, t=2, p=1).
-const ARGON = { memoryCost: 19456, timeCost: 2, parallelism: 1 } as const;
-export const hashPassword = (pw: string) => hash(pw, ARGON);
-export const verifyPassword = (h: string, pw: string) => verify(h, pw).catch(() => false);
+// scrypt-based password hashing (pure Node.js, no native binaries needed).
+// Hash format: "scrypt$<N>$<salt_hex>$<hash_hex>"  (N = cost factor)
+const SCRYPT_N = 65536; // 2^16 — OWASP-recommended cost
+
+export async function hashPassword(pw: string): Promise<string> {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = await new Promise<Buffer>((resolve, reject) =>
+    crypto.scrypt(pw, salt, 64, { N: SCRYPT_N, r: 8, p: 1 }, (err, key) => (err ? reject(err) : resolve(key))),
+  );
+  return `scrypt$${SCRYPT_N}$${salt}$${derived.toString('hex')}`;
+}
+
+export async function verifyPassword(stored: string, pw: string): Promise<boolean> {
+  try {
+    const parts = stored.split('$');
+    if (parts[0] !== 'scrypt' || parts.length !== 4) return false;
+    const [, nStr, salt, hash] = parts;
+    const N = parseInt(nStr, 10);
+    const derived = await new Promise<Buffer>((resolve, reject) =>
+      crypto.scrypt(pw, salt, 64, { N, r: 8, p: 1 }, (err, key) => (err ? reject(err) : resolve(key))),
+    );
+    const target = Buffer.from(hash, 'hex');
+    if (derived.length !== target.length) return false;
+    return crypto.timingSafeEqual(derived, target);
+  } catch {
+    return false;
+  }
+}
 
 export function checkPasswordPolicy(pw: string, email?: string) {
   if (typeof pw !== 'string' || pw.length < 10) throw badRequest('Password must be at least 10 characters.');
