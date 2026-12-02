@@ -1,11 +1,35 @@
 import type { Request } from 'express';
 import type { ClientSession, Types } from 'mongoose';
-import { BenefitEnrollment, BenefitPlan, Course, Employee, Enrollment, Onboarding, User } from '../models/index.js';
+import {
+  Appraisal,
+  Asset,
+  Attendance,
+  AttendanceCorrection,
+  BenefitEnrollment,
+  BenefitPlan,
+  Candidate,
+  Case,
+  Course,
+  Employee,
+  Enrollment,
+  Exit,
+  Expense,
+  Goal,
+  Leave,
+  Onboarding,
+  PayrollAdjustment,
+  PayrollLine,
+  Requisition,
+  SalaryRevision,
+  Session,
+  StoredFile,
+  User,
+} from '../models/index.js';
 import { nextCode } from './sequence.js';
 import { getSettings } from './settings.js';
 import { audit } from './audit.js';
 import { createInvite } from './auth.js';
-import { badRequest, unprocessable } from '../utils/errors.js';
+import { badRequest, conflict, notFound, unprocessable } from '../utils/errors.js';
 import { addDays, ageOn, todayIST } from '../utils/dates.js';
 
 export const ONBOARDING_TASKS: [string, 'HR' | 'Employee' | 'Manager' | 'IT', number][] = [
@@ -88,4 +112,47 @@ export async function inviteFor(userId: Types.ObjectId) {
 
 export function assertNotExited(e: { status: string }) {
   if (e.status === 'Exited') throw unprocessable('This employee has exited; the record is read-only.');
+}
+
+/** Permanently removes an employee, their login account/sessions, and operational records. */
+export async function deleteEmployeeRecords(req: Request, id: string, session: ClientSession) {
+  const emp = await Employee.findById(id).session(session);
+  if (!emp) throw notFound('Employee');
+
+  const payrollLine = await PayrollLine.findOne({ employeeId: emp._id }, { status: 1 }).session(session).lean();
+  if (payrollLine) {
+    if (payrollLine.status === 'Locked') throw conflict('Cannot delete an employee with locked payroll history. Use Offboarding instead.');
+    throw conflict('Delete or recalculate the draft payroll run containing this employee first.');
+  }
+
+  const user = await User.findOne({ employeeId: emp._id }, { _id: 1 }).session(session).lean();
+  if (user) {
+    await Session.deleteMany({ userId: user._id }, { session });
+    await User.deleteOne({ _id: user._id }, { session });
+  }
+
+  await Promise.all([
+    Employee.updateMany({ managerId: emp._id }, { $set: { managerId: null } }, { session }),
+    Requisition.updateMany({ hiringManagerId: emp._id }, { $set: { hiringManagerId: null } }, { session }),
+    Candidate.updateMany({ hiredEmployeeId: emp._id }, { $unset: { hiredEmployeeId: 1 } }, { session }),
+    Asset.updateMany({ assignedTo: emp._id }, { $set: { assignedTo: null, assignedOn: null, status: 'In stock' } }, { session }),
+    StoredFile.updateMany({ ownerEmployeeId: emp._id }, { $unset: { ownerEmployeeId: 1 } }, { session }),
+    Onboarding.deleteMany({ employeeId: emp._id }, { session }),
+    BenefitEnrollment.deleteMany({ employeeId: emp._id }, { session }),
+    Enrollment.deleteMany({ employeeId: emp._id }, { session }),
+    SalaryRevision.deleteMany({ employeeId: emp._id }, { session }),
+    Goal.deleteMany({ employeeId: emp._id }, { session }),
+    Appraisal.deleteMany({ employeeId: emp._id }, { session }),
+    Attendance.deleteMany({ employeeId: emp._id }, { session }),
+    AttendanceCorrection.deleteMany({ employeeId: emp._id }, { session }),
+    Leave.deleteMany({ employeeId: emp._id }, { session }),
+    Expense.deleteMany({ employeeId: emp._id }, { session }),
+    PayrollAdjustment.deleteMany({ employeeId: emp._id }, { session }),
+    Case.deleteMany({ requesterId: emp._id }, { session }),
+    Exit.deleteMany({ employeeId: emp._id }, { session }),
+  ]);
+
+  await Employee.deleteOne({ _id: emp._id }, { session });
+  await audit(req, 'Employee deleted', 'Employee', emp._id, { code: emp.code, name: emp.name }, session);
+  return { ok: true, id: String(emp._id), code: emp.code };
 }

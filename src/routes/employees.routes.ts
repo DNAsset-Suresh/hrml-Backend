@@ -13,3 +13,4 @@ employeesRouter.get('/:id', controller.getById);
 employeesRouter.post('/:id/reveal', controller.postByIdReveal);
 employeesRouter.post('/', requireRole('hr'), controller.postRoot);
 employeesRouter.patch('/:id', requireRole('hr'), controller.patchById);
+employeesRouter.delete('/:id', requireRole('hr'), controller.deleteById);

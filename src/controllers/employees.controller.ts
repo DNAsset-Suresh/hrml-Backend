@@ -5,7 +5,7 @@ import { assertCanView, isHR, isSelf, serializeEmployee, visibleEmployeeIds } fr
 import { audit } from '../services/audit.js';
 import { createInvite, verifyPassword } from '../services/auth.js';
 import { ctcAt, revisionsByEmployee } from '../services/compensation.js';
-import { createEmployeeRecords, validateEmployeeRules } from '../services/employees.js';
+import { createEmployeeRecords, deleteEmployeeRecords, validateEmployeeRules } from '../services/employees.js';
 import { withTxn } from '../services/txn.js';
 import { todayIST } from '../utils/dates.js';
 import { badRequest, forbidden, notFound } from '../utils/errors.js';
@@ -141,4 +141,13 @@ export const patchById: RequestHandler = async (req, res) => {
   if (b.role || b.email || b.name) await User.updateOne({ employeeId: e._id }, { ...(b.role ? { role: b.role } : {}), ...(b.email ? { email: b.email } : {}), ...(b.name ? { displayName: b.name } : {}) });
   await audit(req, 'Employee updated', 'Employee', e._id, { fields: Object.keys(fields) });
   res.json(serializeEmployee(e.toObject(), ctx(req)));
+};
+
+/** DELETE /api/v1/employees/:id */
+export const deleteById: RequestHandler = async (req, res) => {
+  const c = ctx(req);
+  const id = parse(objectId, req.params.id);
+  if (isSelf(c, id)) throw badRequest('You cannot delete your own employee record.');
+  const result = await withTxn((session) => deleteEmployeeRecords(req, id, session));
+  res.json(result);
 };
