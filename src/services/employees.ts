@@ -11,6 +11,7 @@ import {
   Case,
   Course,
   Employee,
+  EmployeeDocument,
   Enrollment,
   Exit,
   Expense,
@@ -24,6 +25,7 @@ import {
   Session,
   StoredFile,
   User,
+  WorkLocation,
 } from '../models/index.js';
 import { nextCode } from './sequence.js';
 import { getSettings } from './settings.js';
@@ -57,6 +59,7 @@ export type NewEmployee = {
   managerId?: string | null;
   role: 'hr' | 'manager' | 'employee';
   state: string;
+  workLocationId?: string | null;
   ctcPaise: number;
   pan?: string;
   uan?: string;
@@ -64,6 +67,11 @@ export type NewEmployee = {
   bankAccount?: string;
   ifsc?: string;
   address?: string;
+  probationMonths?: number;
+  probationEndDate?: string;
+  confirmationDate?: string;
+  status?: 'Active' | 'On Probation';
+  createLogin?: boolean;
 };
 
 export async function validateEmployeeRules(d: Partial<NewEmployee>, selfId?: string) {
@@ -72,6 +80,10 @@ export async function validateEmployeeRules(d: Partial<NewEmployee>, selfId?: st
   if (d.dob && d.doj) {
     if (d.dob >= d.doj) throw badRequest('Date of birth must be before the joining date.');
     if (ageOn(d.dob, d.doj) < (s.minJoiningAge ?? 18)) throw badRequest(`Employee must be at least ${s.minJoiningAge ?? 18} years old on the joining date.`);
+  }
+  if (d.workLocationId) {
+    const loc = await WorkLocation.findById(d.workLocationId).lean();
+    if (!loc) throw badRequest('The selected work location was not found.');
   }
   if (d.managerId) {
     if (selfId && d.managerId === selfId) throw badRequest('An employee cannot report to themselves.');
@@ -92,8 +104,27 @@ export async function validateEmployeeRules(d: Partial<NewEmployee>, selfId?: st
 export async function createEmployeeRecords(req: Request | null, d: NewEmployee, session: ClientSession) {
   await validateEmployeeRules(d);
   const code = await nextCode('employee', 'EMP', 4);
-  const [emp] = await Employee.create([<any>{ ...d, code, managerId: d.managerId || null, status: 'Active' }], { session });
-  const [user] = await User.create([{ email: d.email, role: d.role, employeeId: emp._id, displayName: d.name, status: 'invited' }], { session });
+  const { createLogin = true, ...empFields } = d;
+  const probMonths = empFields.probationMonths ?? 6;
+  const probEnd = empFields.probationEndDate || (probMonths > 0 ? addDays(d.doj, probMonths * 30) : '');
+  const [emp] = await Employee.create(
+    [
+      <any>{
+        ...empFields,
+        code,
+        managerId: d.managerId || null,
+        workLocationId: d.workLocationId || null,
+        probationMonths: probMonths,
+        probationEndDate: probEnd,
+        status: d.status || 'Active',
+      },
+    ],
+    { session },
+  );
+  let user: any = null;
+  if (createLogin) {
+    [user] = await User.create([{ email: d.email, role: d.role, employeeId: emp._id, displayName: d.name, status: 'invited' }], { session });
+  }
   await Onboarding.create(
     [{ employeeId: emp._id, startedOn: todayIST(), tasks: ONBOARDING_TASKS.map(([title, owner, off]) => ({ title, owner, dueDate: addDays(d.doj, off) })) }],
     { session },
@@ -102,7 +133,7 @@ export async function createEmployeeRecords(req: Request | null, d: NewEmployee,
   if (plans.length) await BenefitEnrollment.create(plans.map((p) => ({ employeeId: emp._id, planId: p._id, since: d.doj })), { session, ordered: true });
   const courses = await Course.find({ mandatory: true, active: true }).session(session).lean();
   if (courses.length) await Enrollment.create(courses.map((c) => ({ employeeId: emp._id, courseId: c._id, status: 'Enrolled', assignedBy: req?.auth?.userId })), { session, ordered: true });
-  await audit(req, 'Employee created', 'Employee', emp._id, { code, dept: d.dept }, session);
+  await audit(req, 'Employee created', 'Employee', emp._id, { code, dept: d.dept, createLogin }, session);
   return { emp, user };
 }
 
@@ -150,6 +181,7 @@ export async function deleteEmployeeRecords(req: Request, id: string, session: C
     PayrollAdjustment.deleteMany({ employeeId: emp._id }, { session }),
     Case.deleteMany({ requesterId: emp._id }, { session }),
     Exit.deleteMany({ employeeId: emp._id }, { session }),
+    EmployeeDocument.deleteMany({ employeeId: emp._id }, { session }),
   ]);
 
   await Employee.deleteOne({ _id: emp._id }, { session });

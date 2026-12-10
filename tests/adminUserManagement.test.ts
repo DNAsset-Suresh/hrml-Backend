@@ -18,10 +18,10 @@ describe('Admin configuration and user management security', () => {
     expect(() => checkPasswordPolicy('SuperStr0ngPass!2026', 'user@example.com')).not.toThrow();
   });
 
-  it('hashes passwords with Argon2id and verifies correctly', async () => {
+  it('hashes passwords with scrypt and verifies correctly', async () => {
     const raw = 'SecurePassword#2026';
     const hashed = await hashPassword(raw);
-    expect(hashed).toMatch(/^\$argon2id\$/);
+    expect(hashed).toMatch(/^scrypt\$65536\$/);
 
     const match = await verifyPassword(hashed, raw);
     expect(match).toBe(true);

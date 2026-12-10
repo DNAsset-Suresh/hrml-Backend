@@ -1,5 +1,5 @@
 import type { Types } from 'mongoose';
-import { annualTax, esiFor, pfFor, professionalTax, structureFor, type Rules } from './statutory.js';
+import { esiFor, monthlyTdsFor, pfFor, professionalTax, remainingFinancialMonths, structureFor, type Rules } from './statutory.js';
 import { ctcAt, type Rev } from './compensation.js';
 import type { DayInfo } from './dayStatus.js';
 import { daysInMonth, monthEnd, monthStart } from '../utils/dates.js';
@@ -20,6 +20,7 @@ export type EmpForPay = {
   esic?: string;
   bankAccount?: string;
   ifsc?: string;
+  taxProfile?: { regime?: 'New' | 'Old'; declaredDeductionsPaise?: number };
 };
 
 /** Employment window inside a period, from joining/leaving dates (not current status). */
@@ -44,6 +45,9 @@ export type PayInput = {
   payroll: { basicPct: number; hraPctOfBasic: number };
   reimbursementPaise: number;
   adjustmentPaise: number;
+  halfYearPriorGrossPaise?: number;
+  fyPriorGrossPaise?: number;
+  fyPriorTdsPaise?: number;
 };
 
 /**
@@ -74,8 +78,30 @@ export function calculateLine(p: PayInput) {
   const fullMonth = structureFor(p.rules, ctcAt(p.emp.ctcPaise, p.revisions, p.to), p.payroll);
   const pf = pfFor(p.rules, basic);
   const esi = esiFor(p.rules, fullMonth.gross, gross);
-  const pt = gross > 0 ? professionalTax(p.rules, p.emp.state, gross, m) : 0;
-  const tds = gross > 0 ? roundRupee((annualTax(p.rules, fullMonth.gross * 12) / 12) * (paid / D)) : 0;
+  const halfYearGross = (p.halfYearPriorGrossPaise || 0) + gross;
+  const pt = gross > 0 ? professionalTax(p.rules, p.emp.state, gross, m, halfYearGross) : 0;
+  const remMonths = remainingFinancialMonths(m);
+  const fyStartYear = m >= 4 ? y : y - 1;
+  const fyStartPeriod = `${fyStartYear}-04`;
+  const dojPeriod = p.emp.doj.slice(0, 7);
+  const effectiveStartPeriod = dojPeriod > fyStartPeriod ? dojPeriod : fyStartPeriod;
+  const [sy, sm] = effectiveStartPeriod.split('-').map(Number);
+  const elapsedMonthsInFy = Math.max(1, (y - sy) * 12 + (m - sm) + 1);
+  const priorGross =
+    p.fyPriorGrossPaise && p.fyPriorGrossPaise > 0
+      ? p.fyPriorGrossPaise
+      : fullMonth.gross * Math.max(0, elapsedMonthsInFy - 1);
+  const projectedAnnualGross = priorGross + gross + fullMonth.gross * Math.max(0, remMonths - 1);
+  const tds =
+    gross > 0
+      ? monthlyTdsFor({
+          rules: p.rules,
+          projectedAnnualGrossPaise: projectedAnnualGross,
+          month: m,
+          tdsDeductedYtdPaise: p.fyPriorTdsPaise || 0,
+          taxProfile: p.emp.taxProfile,
+        })
+      : 0;
   const deductions = { pf: gross > 0 ? pf.employee : 0, esi: esi.employee, pt, tds };
   const totalDeductions = deductions.pf + deductions.esi + deductions.pt + deductions.tds;
   const warnings: string[] = [];

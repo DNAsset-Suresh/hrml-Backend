@@ -17,10 +17,10 @@ export const getStatus: RequestHandler = (_req, res) => {
 /** POST /api/v1/files/upload-url */
 export const postUploadUrl: RequestHandler = async (req, res) => {
   const c = ctx(req);
-  const b = parse(z.object({ purpose: z.enum(['receipt', 'resume', 'document', 'case', 'logo']), filename: reqStr(150), contentType: z.string().max(100), size: z.number().int().min(1).max(MAX_FILE_BYTES, 'Files must be 5 MB or smaller.') }), req.body);
+  const b = parse(z.object({ purpose: z.enum(['receipt', 'resume', 'document', 'case', 'logo', 'work_report']), filename: reqStr(150), contentType: z.string().max(100), size: z.number().int().min(1).max(MAX_FILE_BYTES, 'Files must be 5 MB or smaller.') }), req.body);
   if (!FILE_TYPES[b.purpose].includes(b.contentType)) throw badRequest(`This file type is not allowed. Allowed: ${FILE_TYPES[b.purpose].join(', ')}`);
   if ((b.purpose === 'resume' || b.purpose === 'logo') && !isHR(c)) throw forbidden();
-  if (!c.employeeId && ['receipt', 'case', 'document'].includes(b.purpose)) throw forbidden();
+  if (!c.employeeId && ['receipt', 'case', 'document', 'work_report'].includes(b.purpose)) throw forbidden();
   const ext = b.filename.includes('.') ? b.filename.split('.').pop()!.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 5) : 'bin';
   const key = `${b.purpose}/${new Date().toISOString().slice(0, 7)}/${crypto.randomUUID()}.${ext}`;
   const url = await signedUpload(key, b.contentType, b.size); // throws 503 when storage is not configured

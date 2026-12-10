@@ -5,7 +5,9 @@ import { ObjectId, dateOnly, opts } from './common.js';
 const ruleSchema = new Schema(
   {
     effectiveFrom: { ...dateOnly, required: true, unique: true },
+    effectiveTo: { ...dateOnly, default: '' },
     rules: { type: Schema.Types.Mixed, required: true },
+    ruleMeta: { type: Schema.Types.Mixed, default: null },
     source: { type: String, required: true },
     notes: { type: String, default: '' },
     verified: { type: Boolean, default: false },

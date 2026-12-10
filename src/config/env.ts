@@ -40,6 +40,10 @@ export type AppEnv = {
     };
     isConfigured: boolean;
   };
+  gps: {
+    maxAccuracyMeters: number;
+    hardMaxAccuracyMeters: number;
+  };
 };
 
 const REQUIRED = ['MONGODB_URI', 'MONGODB_DB', 'SESSION_SECRET'] as const;
@@ -104,6 +108,10 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
         from: source.MAIL_FROM || 'DNAsset HRMS <noreply@example.com>',
       },
       isConfigured: Boolean(source.SMTP_HOST && source.SMTP_USER && source.SMTP_PASS),
+    },
+    gps: {
+      maxAccuracyMeters: Math.max(10, Number(source.GPS_MAX_ACCURACY_METERS || 150) || 150),
+      hardMaxAccuracyMeters: Math.max(100, Number(source.GPS_HARD_MAX_ACCURACY_METERS || 1000) || 1000),
     },
   };
   if (source === process.env) cached = env;

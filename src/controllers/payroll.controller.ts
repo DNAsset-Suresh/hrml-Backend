@@ -4,7 +4,7 @@ import { ComplianceFiling, Employee, PayrollAdjustment, PayrollLine, PayrollRun,
 import { isHR, isSelf } from '../services/access.js';
 import { audit } from '../services/audit.js';
 import { calculateRun, lockRun } from '../services/payroll.js';
-import { DEFAULT_RULES, DEFAULT_RULES_SOURCE, rulesFor } from '../services/statutory.js';
+import { DEFAULT_RULE_META, DEFAULT_RULES, DEFAULT_RULES_SOURCE, evaluateOverallVerification, RULE_VERIFICATION_STATUSES, rulesFor, type RuleKey, type RuleMetaMap } from '../services/statutory.js';
 import { monthEnd, shiftMonth, todayIST } from '../utils/dates.js';
 import { badRequest, conflict, notFound } from '../utils/errors.js';
 import { mask } from '../utils/mask.js';
@@ -77,12 +77,49 @@ export const postAdjustments: RequestHandler = async (req, res) => {
   res.status(201).json(a.toObject());
 };
 
+/** PATCH /api/v1/payroll/adjustments/:id */
+export const patchAdjustmentsById: RequestHandler = async (req, res) => {
+  const id = parse(objectId, req.params.id);
+  const b = parse(
+    z.object({
+      sourcePeriod: monthStr.optional(),
+      amount: z.coerce.number().finite().refine((n) => n !== 0, 'Amount cannot be zero.').optional(),
+      reason: reqStr(300).optional(),
+      status: z.enum(['Pending', 'Cancelled']).optional(),
+    }),
+    req.body,
+  );
+  const existing = await PayrollAdjustment.findById(id);
+  if (!existing) throw notFound('Adjustment');
+  if (existing.status === 'Applied') throw conflict('Applied adjustments are locked in payroll and cannot be edited.');
+  if (b.sourcePeriod !== undefined) {
+    const locked = await PayrollRun.findOne({ period: b.sourcePeriod, status: 'Locked' }).lean();
+    if (!locked) throw badRequest('Adjustments correct locked periods. That period is not locked; recalculate it instead.');
+    existing.sourcePeriod = b.sourcePeriod;
+  }
+  if (b.amount !== undefined) existing.amountPaise = Math.round(b.amount * 100);
+  if (b.reason !== undefined) existing.reason = b.reason;
+  if (b.status !== undefined) existing.status = b.status;
+  await existing.save();
+  await audit(req, 'Payroll adjustment updated', 'PayrollAdjustment', id, { sourcePeriod: existing.sourcePeriod, amountPaise: existing.amountPaise, status: existing.status });
+  res.json(existing.toObject());
+};
+
 /** POST /api/v1/payroll/adjustments/:id/cancel */
 export const postAdjustmentsByIdCancel: RequestHandler = async (req, res) => {
   const a = await PayrollAdjustment.findOneAndUpdate({ _id: parse(objectId, req.params.id), status: 'Pending' }, { status: 'Cancelled' }, { returnDocument: 'after' });
   if (!a) throw conflict('Only pending adjustments can be cancelled.');
   await audit(req, 'Payroll adjustment cancelled', 'PayrollAdjustment', a._id, {});
   res.json(a.toObject());
+};
+
+/** DELETE /api/v1/payroll/adjustments/:id */
+export const deleteAdjustmentsById: RequestHandler = async (req, res) => {
+  const id = parse(objectId, req.params.id);
+  const a = await PayrollAdjustment.findOneAndDelete({ _id: id, status: 'Cancelled' }).lean();
+  if (!a) throw conflict('Only cancelled adjustments can be deleted. Cancel a pending adjustment first.');
+  await audit(req, 'Payroll adjustment deleted', 'PayrollAdjustment', id, { employeeId: a.employeeId, sourcePeriod: a.sourcePeriod, amountPaise: a.amountPaise });
+  res.json({ ok: true, id: String(id) });
 };
 
 // ---- Payslips: employees see only their own locked lines ----
@@ -106,20 +143,100 @@ export const getPayslipsByLineId: RequestHandler = async (req, res) => {
 // ---- Statutory rule sets (effective-dated) ----
 /** GET /api/v1/payroll/rules */
 export const getRules: RequestHandler = async (_req, res) => {
-  const sets = await StatutoryRuleSet.find().sort({ effectiveFrom: -1 }).lean();
-  res.json({ items: sets, defaults: { rules: DEFAULT_RULES, source: DEFAULT_RULES_SOURCE }, current: await rulesFor(todayIST()) });
+  const [sets, activeEmployeeCount, current] = await Promise.all([
+    StatutoryRuleSet.find().sort({ effectiveFrom: -1 }).lean(),
+    Employee.countDocuments({ status: { $ne: 'Exited' } }),
+    rulesFor(todayIST()),
+  ]);
+  res.json({
+    items: sets,
+    defaults: { rules: DEFAULT_RULES, ruleMeta: DEFAULT_RULE_META, source: DEFAULT_RULES_SOURCE },
+    current,
+    thresholdStatus: {
+      activeEmployeeCount,
+      epfThreshold: 20,
+      epfReviewTriggered: activeEmployeeCount >= 20 && current.rules.pf?.enabled !== true,
+      esiThreshold: 10,
+      esiReviewTriggered: activeEmployeeCount >= 10 && current.rules.esi?.enabled !== true,
+    },
+  });
 };
+
+const ruleMetaItemSchema = z.object({
+  ruleName: reqStr(160),
+  registrationStatus: reqStr(160),
+  applicable: z.boolean(),
+  verificationStatus: z.enum(RULE_VERIFICATION_STATUSES),
+  effectiveFrom: dateStr,
+  effectiveTo: z.union([z.literal(''), dateStr]).optional(),
+  sourceName: str(240).optional().default(''),
+  sourceUrl: str(400).optional().default(''),
+  verifiedAt: str(40).optional(),
+  verifiedBy: str(120).optional(),
+  notes: str(500).optional(),
+  reason: str(600).optional().default(''),
+});
 
 /** POST /api/v1/payroll/rules */
 export const postRules: RequestHandler = async (req, res) => {
   const c = ctx(req);
-  const b = parse(z.object({ effectiveFrom: dateStr, rules: z.record(z.string(), z.any()), source: reqStr(500), notes: str(2000).optional(), verified: z.boolean().default(false) }), req.body);
+  const b = parse(
+    z.object({
+      effectiveFrom: dateStr,
+      effectiveTo: z.union([z.literal(''), dateStr]).optional(),
+      rules: z.record(z.string(), z.any()),
+      ruleMeta: z.object({
+        pf: ruleMetaItemSchema,
+        esi: ruleMetaItemSchema,
+        pt: ruleMetaItemSchema,
+        tds: ruleMetaItemSchema,
+      }).optional(),
+      source: reqStr(500),
+      notes: str(2000).optional(),
+      verified: z.boolean().default(false),
+    }),
+    req.body,
+  );
   const lockedAfter = await PayrollRun.findOne({ status: 'Locked', period: { $gte: b.effectiveFrom.slice(0, 7) } }).lean();
   if (lockedAfter) throw badRequest(`Payroll ${lockedAfter.period} is already locked; new rules must take effect after it.`);
   const merged = { ...DEFAULT_RULES, ...(b.rules as any) };
   for (const k of ['pf', 'esi', 'pt', 'tds', 'gratuity', 'filing']) if (typeof merged[k] !== 'object') throw badRequest(`Rule section "${k}" is missing.`);
-  const r = await StatutoryRuleSet.create({ ...b, rules: merged, createdBy: c.userId });
-  await audit(req, 'Statutory rules added', 'StatutoryRuleSet', r._id, { effectiveFrom: b.effectiveFrom, verified: b.verified });
+
+  const mergedMeta: RuleMetaMap = b.ruleMeta ? ({ ...DEFAULT_RULE_META, ...b.ruleMeta } as RuleMetaMap) : { ...DEFAULT_RULE_META };
+  const nowIso = new Date().toISOString().slice(0, 10);
+  for (const k of ['pf', 'esi', 'pt', 'tds'] as RuleKey[]) {
+    const m = mergedMeta[k];
+    if (['Verified', 'Registration Completed', 'Not Applicable'].includes(m.verificationStatus)) {
+      if (!m.sourceName?.trim() || !m.reason?.trim()) {
+        throw badRequest(`${m.ruleName}: Official source name and reason are required before marking "${m.verificationStatus}".`);
+      }
+      if (['Verified', 'Registration Completed'].includes(m.verificationStatus) && !m.sourceUrl?.trim()) {
+        throw badRequest(`${m.ruleName}: Official source URL is required before marking "${m.verificationStatus}".`);
+      }
+      if (!m.verifiedAt) m.verifiedAt = nowIso;
+      if (!m.verifiedBy) m.verifiedBy = c.displayName;
+    }
+  }
+  // Never deduct unverified or non-applicable PF/ESI automatically.
+  if (!mergedMeta.pf.applicable || !['Verified', 'Registration Completed'].includes(mergedMeta.pf.verificationStatus)) {
+    merged.pf = { ...merged.pf, enabled: false };
+  }
+  if (!mergedMeta.esi.applicable || !['Verified', 'Registration Completed'].includes(mergedMeta.esi.verificationStatus)) {
+    merged.esi = { ...merged.esi, enabled: false };
+  }
+
+  const overallVerified = evaluateOverallVerification(mergedMeta);
+  const r = await StatutoryRuleSet.create({
+    effectiveFrom: b.effectiveFrom,
+    effectiveTo: b.effectiveTo || '',
+    source: b.source,
+    notes: b.notes || '',
+    rules: merged,
+    ruleMeta: mergedMeta,
+    verified: overallVerified,
+    createdBy: c.userId,
+  });
+  await audit(req, 'Statutory rules added', 'StatutoryRuleSet', r._id, { effectiveFrom: b.effectiveFrom, verified: overallVerified });
   res.status(201).json(r.toObject());
 };
 

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
@@ -6,6 +7,7 @@ import helmet from 'helmet';
 import { createApp } from './app.js';
 import { describeEnv, loadEnv } from './config/env.js';
 import { connectDb } from './config/db.js';
+import { initSocket } from './services/socket.js';
 import { log } from './utils/logger.js';
 
 /**
@@ -28,8 +30,8 @@ try {
           defaultSrc: ["'self'"],
           styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
           fontSrc: ["'self'", 'https://fonts.gstatic.com'],
-          imgSrc: ["'self'", 'data:', 'blob:'],
-          connectSrc: ["'self'", 'https:'],
+          imgSrc: ["'self'", 'data:', 'blob:', 'https://tile.openstreetmap.org'],
+          connectSrc: ["'self'", 'https:', 'ws:', 'wss:'],
           frameAncestors: ["'none'"],
           // Allow plain http on localhost; put HTTPS in front for real deployments.
           upgradeInsecureRequests: null,
@@ -42,7 +44,9 @@ try {
     log('info', 'Serving the built frontend', { from: frontendDist });
   }
   server.use(createApp());
-  server.listen(env.port, () => log('info', `DNAsset HRMS listening on http://localhost:${env.port}`, describeEnv(env)));
+  const httpServer = http.createServer(server);
+  initSocket(httpServer);
+  httpServer.listen(env.port, () => log('info', `DNAsset HRMS listening on http://localhost:${env.port}`, describeEnv(env)));
   connectDb().then(
     () => log('info', 'Database connected', { database: env.mongoDb }),
     (e) => log('error', 'Database connection failed (the API will keep retrying per request)', { name: e?.name, message: e?.message?.replace(/mongodb(\+srv)?:\/\/[^@\s]+@/g, 'mongodb$1://***@') }),

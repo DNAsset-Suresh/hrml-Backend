@@ -53,7 +53,7 @@ const fileSchema = new Schema(
     key: { type: String, required: true, unique: true },
     ownerEmployeeId: { type: ObjectId, ref: 'Employee' },
     uploadedBy: { type: ObjectId, ref: 'User', required: true },
-    purpose: { type: String, enum: ['receipt', 'resume', 'document', 'case', 'logo'], required: true },
+    purpose: { type: String, enum: ['receipt', 'resume', 'document', 'case', 'logo', 'work_report'], required: true },
     filename: { type: String, required: true },
     contentType: { type: String, required: true },
     size: { type: Number, required: true },
@@ -62,3 +62,28 @@ const fileSchema = new Schema(
   opts,
 );
 export const StoredFile = model('StoredFile', fileSchema);
+
+export const POLICY_CATEGORIES = ['HR Policy', 'POSH', 'IT & Security', 'Leave & Attendance', 'Form / Handbook'] as const;
+const policySchema = new Schema(
+  {
+    title: { type: String, required: true, trim: true, maxlength: 160 },
+    category: { type: String, enum: POLICY_CATEGORIES, default: 'HR Policy' },
+    version: { type: String, required: true, trim: true, default: '1.0' },
+    effectiveFrom: { type: String, required: true, match: /^\d{4}-\d{2}-\d{2}$/ },
+    summary: { type: String, default: '', trim: true, maxlength: 500 },
+    content: { type: String, required: true, trim: true, maxlength: 12000 },
+    requiresAcknowledgement: { type: Boolean, default: true },
+    active: { type: Boolean, default: true },
+    createdBy: { type: ObjectId, ref: 'User' },
+    acknowledgements: [
+      {
+        employeeId: { type: ObjectId, ref: 'Employee', required: true },
+        acknowledgedAt: { type: Date, default: Date.now },
+        version: { type: String, required: true },
+      },
+    ],
+  },
+  opts,
+);
+policySchema.index({ active: 1, effectiveFrom: -1 });
+export const HrPolicy = model('HrPolicy', policySchema);

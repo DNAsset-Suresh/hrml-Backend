@@ -33,17 +33,49 @@ async function settledDates(empIds: Types.ObjectId[], period: string) {
   return map;
 }
 
-export async function computeForEmployee(emp: EmpForPay, period: string, opts: { from?: string; to?: string; excluded?: Set<string>; reimbursementPaise?: number; adjustmentPaise?: number } = {}) {
-  const settings = await getSettings();
+export async function computeForEmployee(
+  emp: EmpForPay,
+  period: string,
+  opts: {
+    from?: string;
+    to?: string;
+    excluded?: Set<string>;
+    reimbursementPaise?: number;
+    adjustmentPaise?: number;
+    preloaded?: {
+      settings?: Awaited<ReturnType<typeof getSettings>>;
+      rules?: Awaited<ReturnType<typeof rulesFor>>;
+      cal?: Awaited<ReturnType<typeof loadCalendar>>;
+      revs?: any[];
+      priorLines?: any[];
+    };
+  } = {},
+) {
+  const settings = opts.preloaded?.settings ?? (await getSettings());
   const win = employmentWindow(emp, period);
   if (!win) return null;
   const from = opts.from && opts.from > win.from ? opts.from : win.from;
   const to = opts.to && opts.to < win.to ? opts.to : win.to;
   if (from > to) return null;
-  const cal = await loadCalendar(from, to, settings.weekendDays);
+  const cal = opts.preloaded?.cal ?? (await loadCalendar(from, to, settings.weekendDays));
   const days = await dayInfos(emp._id, from, to, cal, todayIST());
-  const rules = await rulesFor(monthEnd(period));
-  const revs = (await revisionsByEmployee([emp._id])).get(String(emp._id)) || [];
+  const rules = opts.preloaded?.rules ?? (await rulesFor(monthEnd(period)));
+  const revs = opts.preloaded?.revs ?? ((await revisionsByEmployee([emp._id])).get(String(emp._id)) || []);
+  const [py, pm] = period.split('-').map(Number);
+  const fyStart = pm >= 4 ? `${py}-04` : `${py - 1}-04`;
+  const hyStart = pm >= 4 && pm <= 9 ? `${py}-04` : pm >= 10 ? `${py}-10` : `${py - 1}-10`;
+  const priorLines =
+    opts.preloaded?.priorLines ??
+    (await PayrollLine.find(
+      { employeeId: emp._id, period: { $gte: fyStart, $lt: period } },
+      { period: 1, grossPaise: 1, 'deductions.tds': 1 },
+    ).lean());
+  const halfYearPriorGrossPaise = priorLines
+    .filter((l: any) => l.period >= hyStart)
+    .reduce((s, l: any) => s + (l.grossPaise || 0), 0);
+  const fyPriorGrossPaise = priorLines.reduce((s, l: any) => s + (l.grossPaise || 0), 0);
+  const fyPriorTdsPaise = priorLines.reduce((s, l: any) => s + (l.deductions?.tds || 0), 0);
+
   const line = calculateLine({
     emp,
     period,
@@ -56,6 +88,9 @@ export async function computeForEmployee(emp: EmpForPay, period: string, opts: {
     payroll: settings.payroll as any,
     reimbursementPaise: opts.reimbursementPaise || 0,
     adjustmentPaise: opts.adjustmentPaise || 0,
+    halfYearPriorGrossPaise,
+    fyPriorGrossPaise,
+    fyPriorTdsPaise,
   });
   if (line.eligibleDays === 0) return null;
   return { line, rules };
@@ -71,34 +106,78 @@ export async function calculateRun(req: Request, period: string) {
 
   const a = monthStart(period);
   const b = monthEnd(period);
-  const emps = (await Employee.find({ doj: { $lte: b }, $or: [{ lwd: '' }, { lwd: null }, { lwd: { $gte: a } }] }).lean()) as unknown as EmpForPay[];
-  const excludedMap = await settledDates(emps.map((e) => e._id), period);
-  const rules = await rulesFor(b);
+  const [py, pm] = period.split('-').map(Number);
+  const fyStart = pm >= 4 ? `${py}-04` : `${py - 1}-04`;
+
+  const [emps, settings, rules] = await Promise.all([
+    Employee.find({ status: { $ne: 'Inactive' }, doj: { $lte: b }, $or: [{ lwd: '' }, { lwd: null }, { lwd: { $gte: a } }] }).lean() as unknown as Promise<EmpForPay[]>,
+    getSettings(),
+    rulesFor(b),
+  ]);
 
   const run =
     existing ??
     (await PayrollRun.create({ period, kind: 'Regular', status: 'Draft', ruleSetId: rules.id ?? undefined, ruleSnapshot: { ...rules, rules: rules.rules } }));
-  const lines: any[] = [];
-  for (const e of emps) {
-    // Claims not yet paid and not reserved by another run (this run's own reservations are re-taken below).
-    const exps = await Expense.find({ employeeId: e._id, status: 'Approved', 'payment.via': { $exists: false }, reservedByRunId: { $in: [null, run._id] } }, { _id: 1, amountPaise: 1 }).lean();
-    const adjs = await PayrollAdjustment.find({ employeeId: e._id, status: 'Pending' }, { amountPaise: 1 }).lean();
-    const r = await computeForEmployee(e, period, {
-      excluded: excludedMap.get(String(e._id)),
-      reimbursementPaise: exps.reduce((s, x) => s + x.amountPaise, 0),
-      adjustmentPaise: adjs.reduce((s, x) => s + x.amountPaise, 0),
-    });
-    if (!r) continue;
-    lines.push({
-      runId: run._id,
-      period,
-      status: 'Draft',
-      employeeId: e._id,
-      snapshot: { code: e.code, name: e.name, dept: e.dept, designation: e.designation, state: e.state, doj: e.doj, lwd: e.lwd || '', pan: e.pan || '', uan: e.uan || '', esic: e.esic || '', bankAccount: e.bankAccount || '', ifsc: e.ifsc || '', annualCtcPaise: r.line.structure.annualCtcPaise, structure: r.line.structure, adjustmentIds: adjs.map((x) => x._id) },
-      ...r.line,
-      expenseIds: exps.map((x) => x._id),
-    });
+
+  const empIds = emps.map((e) => e._id);
+  const [excludedMap, cal, revsMap, allExps, allAdjs, allPriorLines] = await Promise.all([
+    settledDates(empIds, period),
+    loadCalendar(a, b, settings.weekendDays),
+    revisionsByEmployee(empIds),
+    Expense.find({ employeeId: { $in: empIds }, status: 'Approved', 'payment.via': { $exists: false }, reservedByRunId: { $in: [null, run._id] } }, { _id: 1, employeeId: 1, amountPaise: 1 }).lean(),
+    PayrollAdjustment.find({ employeeId: { $in: empIds }, status: 'Pending' }, { employeeId: 1, amountPaise: 1 }).lean(),
+    PayrollLine.find({ employeeId: { $in: empIds }, period: { $gte: fyStart, $lt: period } }, { employeeId: 1, period: 1, grossPaise: 1, 'deductions.tds': 1 }).lean(),
+  ]);
+
+  const expByEmp = new Map<string, any[]>();
+  for (const x of allExps) {
+    const k = String(x.employeeId);
+    if (!expByEmp.has(k)) expByEmp.set(k, []);
+    expByEmp.get(k)!.push(x);
   }
+  const adjByEmp = new Map<string, any[]>();
+  for (const x of allAdjs) {
+    const k = String(x.employeeId);
+    if (!adjByEmp.has(k)) adjByEmp.set(k, []);
+    adjByEmp.get(k)!.push(x);
+  }
+  const priorByEmp = new Map<string, any[]>();
+  for (const x of allPriorLines) {
+    const k = String(x.employeeId);
+    if (!priorByEmp.has(k)) priorByEmp.set(k, []);
+    priorByEmp.get(k)!.push(x);
+  }
+
+  const computed = await Promise.all(
+    emps.map(async (e) => {
+      const k = String(e._id);
+      const exps = expByEmp.get(k) || [];
+      const adjs = adjByEmp.get(k) || [];
+      const r = await computeForEmployee(e, period, {
+        excluded: excludedMap.get(k),
+        reimbursementPaise: exps.reduce((s, x) => s + x.amountPaise, 0),
+        adjustmentPaise: adjs.reduce((s, x) => s + x.amountPaise, 0),
+        preloaded: {
+          settings,
+          rules,
+          cal,
+          revs: revsMap.get(k) || [],
+          priorLines: priorByEmp.get(k) || [],
+        },
+      });
+      if (!r) return null;
+      return {
+        runId: run._id,
+        period,
+        status: 'Draft',
+        employeeId: e._id,
+        snapshot: { code: e.code, name: e.name, dept: e.dept, designation: e.designation, state: e.state, doj: e.doj, lwd: e.lwd || '', pan: e.pan || '', uan: e.uan || '', esic: e.esic || '', bankAccount: e.bankAccount || '', ifsc: e.ifsc || '', annualCtcPaise: r.line.structure.annualCtcPaise, structure: r.line.structure, adjustmentIds: adjs.map((x) => x._id) },
+        ...r.line,
+        expenseIds: exps.map((x) => x._id),
+      };
+    }),
+  );
+  const lines = computed.filter((l): l is NonNullable<typeof l> => l !== null);
   const totals = summarize(lines);
   // Commit atomically, and only while the run is still a Draft.
   await withTxn(async (session) => {

@@ -10,14 +10,19 @@ import { addDays, todayIST } from '../utils/dates.js';
 import { badRequest, conflict, forbidden, notFound } from '../utils/errors.js';
 import { dateStr, objectId, parse, reqStr, rupeesToPaise, str, z } from '../validators/common.js';
 
-async function breakdown(annualCtcPaise: number, state: string, date: string) {
+async function breakdown(
+  annualCtcPaise: number,
+  state: string,
+  date: string,
+  taxProfile?: { regime?: 'New' | 'Old'; declaredDeductionsPaise?: number } | null,
+) {
   const s = await getSettings();
   const { rules, verified, source } = await rulesFor(date);
   const st = structureFor(rules, annualCtcPaise, s.payroll as any);
   const pf = pfFor(rules, st.basic);
   const esi = esiFor(rules, st.gross, st.gross);
   const pt = professionalTax(rules, state, st.gross, +date.slice(5, 7));
-  const tdsAnnual = annualTax(rules, st.gross * 12);
+  const tdsAnnual = annualTax(rules, st.gross * 12, taxProfile);
   const tds = Math.round(tdsAnnual / 12 / 100) * 100;
   return { structure: st, monthly: { pf: pf.employee, esi: esi.employee, pt, tds, net: st.gross - pf.employee - esi.employee - pt - tds }, employer: { pf: pf.employee, esi: esi.employer }, annualTaxPaise: tdsAnnual, rules: { verified, source } };
 }
@@ -42,7 +47,19 @@ export const getEmployeeById: RequestHandler = async (req, res) => {
   const t = todayIST();
   const current = ctcAt(e.ctcPaise, revs as any, t);
   const upcoming = revs.filter((r) => r.effectiveFrom! > t);
-  res.json({ employee: { id: String(e._id), code: e.code, name: e.name, state: e.state }, currentCtcPaise: current, breakdown: await breakdown(current, e.state, t), revisions: revs, upcoming });
+  const taxProfile = {
+    regime: (e as any).taxProfile?.regime === 'Old' ? ('Old' as const) : ('New' as const),
+    declaredDeductionsPaise: (e as any).taxProfile?.declaredDeductionsPaise || 0,
+    notes: (e as any).taxProfile?.notes || '',
+  };
+  res.json({
+    employee: { id: String(e._id), code: e.code, name: e.name, state: e.state },
+    currentCtcPaise: current,
+    taxProfile,
+    breakdown: await breakdown(current, e.state, t, taxProfile),
+    revisions: revs,
+    upcoming,
+  });
 };
 
 /** POST /api/v1/compensation/revisions */
@@ -91,6 +108,57 @@ export const postBenefits: RequestHandler = async (req, res) => {
   }
   await audit(req, 'Benefit plan created', 'BenefitPlan', p._id, { name: b.name, auto: b.auto, enrolled });
   res.status(201).json({ ...p.toObject(), enrolled });
+};
+
+/** PATCH /api/v1/compensation/benefits/:planId */
+export const patchBenefitsByPlanId: RequestHandler = async (req, res) => {
+  const planId = parse(objectId, req.params.planId);
+  const b = parse(
+    z.object({
+      name: reqStr(100).optional(),
+      kind: reqStr(60).optional(),
+      description: str(500).optional(),
+      employerCost: rupeesToPaise.optional(),
+      auto: z.boolean().optional(),
+    }),
+    req.body,
+  );
+  const p = await BenefitPlan.findById(planId);
+  if (!p) throw notFound('Benefit plan');
+  const wasAuto = !!p.auto;
+  if (b.name !== undefined) p.name = b.name;
+  if (b.kind !== undefined) p.kind = b.kind;
+  if (b.description !== undefined) p.description = b.description;
+  if (b.employerCost !== undefined) p.employerCostPaise = b.employerCost;
+  if (b.auto !== undefined) p.auto = b.auto;
+  await p.save();
+  if (!wasAuto && p.auto) {
+    const emps = await Employee.find({ status: { $ne: 'Exited' } }, { _id: 1 }).lean();
+    if (emps.length) {
+      await BenefitEnrollment.bulkWrite(
+        emps.map((e) => ({
+          updateOne: {
+            filter: { employeeId: e._id, planId: p._id },
+            update: { $setOnInsert: { employeeId: e._id, planId: p._id, since: todayIST(), status: 'Enrolled' } },
+            upsert: true,
+          },
+        })),
+      );
+    }
+  }
+  await audit(req, 'Benefit plan updated', 'BenefitPlan', p._id, { name: p.name, auto: p.auto });
+  res.json(p.toObject());
+};
+
+/** DELETE /api/v1/compensation/benefits/:planId */
+export const deleteBenefitsByPlanId: RequestHandler = async (req, res) => {
+  const planId = parse(objectId, req.params.planId);
+  const existing = await BenefitPlan.findById(planId).lean();
+  if (!existing) throw notFound('Benefit plan');
+  await BenefitEnrollment.deleteMany({ planId });
+  await BenefitPlan.deleteOne({ _id: planId });
+  await audit(req, 'Benefit plan deleted', 'BenefitPlan', planId, { name: existing.name });
+  res.json({ ok: true, id: String(planId) });
 };
 
 /** POST /api/v1/compensation/benefits/:planId/enroll */

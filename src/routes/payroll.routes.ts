@@ -12,7 +12,9 @@ payrollRouter.post('/runs/:id/lock', requireRole('hr'), controller.postRunsByIdL
 payrollRouter.delete('/runs/:id', requireRole('hr'), controller.deleteRunsById);
 payrollRouter.get('/adjustments', requireRole('hr'), controller.getAdjustments);
 payrollRouter.post('/adjustments', requireRole('hr'), controller.postAdjustments);
+payrollRouter.patch('/adjustments/:id', requireRole('hr'), controller.patchAdjustmentsById);
 payrollRouter.post('/adjustments/:id/cancel', requireRole('hr'), controller.postAdjustmentsByIdCancel);
+payrollRouter.delete('/adjustments/:id', requireRole('hr'), controller.deleteAdjustmentsById);
 payrollRouter.get('/payslips', requireEmployee, controller.getPayslips);
 payrollRouter.get('/payslips/:lineId', controller.getPayslipsByLineId);
 payrollRouter.get('/rules', requireRole('hr'), controller.getRules);

@@ -66,11 +66,19 @@ export function serializeEmployee(e: any, c: AuthContext, opts: { reveal?: boole
     doj: e.doj,
     dept: e.dept,
     designation: e.designation,
+    employmentType: e.employmentType || 'Full-Time',
     managerId: e.managerId ? String(e.managerId) : null,
     role: e.role,
     state: e.state,
+    workLocationId: e.workLocationId ? String(e.workLocationId) : null,
+    profilePhoto: e.profilePhoto || '',
     status: e.status,
+    probationMonths: e.probationMonths ?? 6,
+    probationEndDate: e.probationEndDate || '',
+    confirmationDate: e.confirmationDate || '',
     lwd: e.lwd || '',
+    deactivatedAt: e.deactivatedAt || null,
+    deactivationReason: e.deactivationReason || '',
     version: e.version,
   };
   const full = isHR(c) || isSelf(c, e._id);
@@ -78,8 +86,20 @@ export function serializeEmployee(e: any, c: AuthContext, opts: { reveal?: boole
   const r = opts.reveal;
   return {
     ...base,
+    personalEmail: e.personalEmail || '',
+    emergencyContact: {
+      name: e.emergencyContact?.name || '',
+      relation: e.emergencyContact?.relation || '',
+      phone: e.emergencyContact?.phone || '',
+    },
     dob: e.dob,
     address: e.address,
+    profileChangeRequests: e.profileChangeRequests || [],
+    taxProfile: {
+      regime: e.taxProfile?.regime === 'Old' ? 'Old' : 'New',
+      declaredDeductionsPaise: e.taxProfile?.declaredDeductionsPaise || 0,
+      notes: e.taxProfile?.notes || '',
+    },
     ctcPaise: e.ctcPaise,
     pan: r ? e.pan || '' : mask(e.pan),
     uan: r ? e.uan || '' : mask(e.uan),

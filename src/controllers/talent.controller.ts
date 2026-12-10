@@ -3,6 +3,7 @@ import { ctx } from '../middleware/context.js';
 import { Candidate, Employee, Offer, Onboarding, Requisition, WorkforcePlan } from '../models/index.js';
 import { isHR, isSelf, scopeFilter } from '../services/access.js';
 import { audit } from '../services/audit.js';
+import { notifyOnboardingTaskAssigned } from '../services/notifications.js';
 import { createInvite } from '../services/auth.js';
 import { ctcAt, revisionsByEmployee } from '../services/compensation.js';
 import { createEmployeeRecords } from '../services/employees.js';
@@ -292,23 +293,85 @@ export const postOffersByIdStatus: RequestHandler = async (req, res) => {
   res.json({ ...u.toObject(), note: b.status === 'Sent' ? 'Marked as sent. DNAsset HRMS did not email the letter; send the downloaded copy yourself.' : undefined });
 };
 
+async function isItStaff(c: any) {
+  if (c.permissions?.includes('it')) return true;
+  if (!c.employeeId) return false;
+  return Boolean(await Employee.exists({ _id: c.employeeId, dept: 'IT', status: { $ne: 'Exited' } }));
+}
+
 // ---------------- Onboarding ----------------
+function buildOnboardingProgress(tasks: any[], today: string) {
+  const total = tasks.length;
+  const done = tasks.filter((t) => Boolean(t.doneAt)).length;
+  const pending = total - done;
+  const overdue = tasks.filter((t) => !t.doneAt && t.dueDate && t.dueDate < today).length;
+  const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+  const onboardingStatus = total > 0 && done === total ? 'Completed' : done > 0 ? 'In Progress' : 'Not Started';
+  return { done, total, pending, overdue, pct, onboardingStatus };
+}
+
 /** GET /api/v1/talent/onboarding */
 export const getOnboarding: RequestHandler = async (req, res) => {
   const c = ctx(req);
-  const f = await scopeFilter(c);
-  const items = await Onboarding.find(f).sort({ createdAt: -1 }).limit(500).populate('employeeId', 'code name dept doj managerId status').lean();
-  res.json({ items: items.map((o) => ({ ...o, progress: { done: o.tasks.filter((t) => t.doneAt).length, total: o.tasks.length } })) });
+  const f = isHR(c) || (await isItStaff(c)) ? {} : await scopeFilter(c);
+  const items = await Onboarding.find(f, { 'tasks.submittedDocument.dataBase64': 0 })
+    .sort({ createdAt: -1 })
+    .limit(500)
+    .populate({
+      path: 'employeeId',
+      select: 'code name dept designation doj managerId status',
+      populate: { path: 'managerId', select: 'code name' },
+    })
+    .lean();
+  const today = todayIST();
+  res.json({
+    items: items.map((o) => {
+      const progress = buildOnboardingProgress(o.tasks || [], today);
+      return { ...o, progress, onboardingStatus: progress.onboardingStatus };
+    }),
+  });
+};
+
+/** GET /api/v1/talent/onboarding/employee/:employeeId */
+export const getOnboardingByEmployee: RequestHandler = async (req, res) => {
+  const c = ctx(req);
+  const rawId = String(req.params.employeeId || '').trim();
+  let empDoc: any = null;
+  if (/^[a-f\d]{24}$/i.test(rawId)) {
+    empDoc = await Employee.findById(rawId, { _id: 1, managerId: 1 }).lean();
+  } else {
+    empDoc = await Employee.findOne({ code: rawId.toUpperCase() }, { _id: 1, managerId: 1 }).lean();
+  }
+  if (!empDoc) throw notFound('Employee');
+
+  const allowed =
+    isHR(c) ||
+    (await isItStaff(c)) ||
+    isSelf(c, empDoc._id) ||
+    (c.role === 'manager' && String(empDoc.managerId) === String(c.employeeId));
+  if (!allowed) throw forbidden('You do not have permission to view this employee onboarding.');
+
+  const ob = await Onboarding.findOne({ employeeId: empDoc._id }, { 'tasks.submittedDocument.dataBase64': 0 })
+    .populate({
+      path: 'employeeId',
+      select: 'code name dept designation doj managerId status',
+      populate: { path: 'managerId', select: 'code name' },
+    })
+    .lean();
+  if (!ob) throw notFound('Onboarding');
+  const progress = buildOnboardingProgress(ob.tasks || [], todayIST());
+  res.json({ ...ob, progress, onboardingStatus: progress.onboardingStatus });
 };
 
 async function canUpdateTask(c: any, ob: any, owner: string) {
   if (isHR(c)) return true;
   if (owner === 'Employee') return isSelf(c, ob.employeeId);
+  if (owner === 'IT') return isItStaff(c);
   if (owner === 'Manager') {
     const e = await Employee.findById(ob.employeeId, { managerId: 1 }).lean();
     return c.role === 'manager' && !!e && String(e.managerId) === String(c.employeeId);
   }
-  return false; // HR / IT / Finance tasks are administered by HR
+  return false; // HR / Finance tasks are administered by HR
 }
 
 /** POST /api/v1/talent/onboarding/:id/tasks/:taskId */
@@ -316,29 +379,192 @@ export const postOnboardingByIdTasksByTaskId: RequestHandler = async (req, res) 
   const c = ctx(req);
   const id = parse(objectId, req.params.id);
   const taskId = parse(objectId, req.params.taskId);
-  const b = parse(z.object({ done: z.boolean() }), req.body);
+  const b = parse(z.object({ done: z.boolean().optional(), reason: str(400).optional(), remarks: str(500).optional() }), req.body);
   const ob = await Onboarding.findById(id);
   if (!ob) throw notFound('Onboarding');
-  const t = ob.tasks.id(taskId);
+  const t: any = ob.tasks.id(taskId);
   if (!t) throw notFound('Task');
-  if (!(await canUpdateTask(c, ob, t.owner))) throw forbidden(`Only ${t.owner === 'Employee' ? 'the employee' : t.owner === 'Manager' ? 'the reporting manager' : 'HR'} or HR can update this task.`);
-  t.doneAt = b.done ? new Date() : (undefined as any);
-  t.doneBy = b.done ? c.userId : (undefined as any);
-  await ob.save();
-  await audit(req, b.done ? 'Onboarding task completed' : 'Onboarding task reopened', 'Onboarding', id, { task: t.title });
-  res.json(ob.toObject());
+  if (!(await canUpdateTask(c, ob, t.owner))) {
+    throw forbidden(`Only ${t.owner === 'Employee' ? 'the employee' : t.owner === 'Manager' ? 'the reporting manager' : 'HR'} or HR can update this task.`);
+  }
+  if (b.remarks !== undefined) {
+    t.remarks = b.remarks;
+    ob.markModified('tasks');
+  }
+  const nextDone = b.done !== undefined ? b.done : Boolean(t.doneAt);
+  const alreadySame = Boolean(t.doneAt) === nextDone;
+  if (!alreadySame) {
+    if (nextDone) {
+      if (t.requiresDocument && !t.submittedDocument?.verifiedAt) {
+        throw unprocessable(
+          t.submittedDocument?.submittedAt
+            ? 'HR must verify the submitted document before marking this task completed.'
+            : 'The required document must be submitted and verified by HR before marking this task completed.',
+        );
+      }
+      t.doneAt = new Date();
+      t.doneBy = c.userId;
+      t.doneByName = c.displayName;
+      t.history = t.history || [];
+      t.history.push({
+        action: 'completed',
+        at: t.doneAt,
+        byUserId: c.userId,
+        byName: c.displayName,
+      });
+    } else {
+      const prevDoneAt = t.doneAt || null;
+      const prevDoneByName = t.doneByName || '';
+      t.history = t.history || [];
+      t.history.push({
+        action: 'reopened',
+        at: new Date(),
+        byUserId: c.userId,
+        byName: c.displayName,
+        reason: b.reason?.trim() || '',
+        originalDoneAt: prevDoneAt,
+        originalDoneByName: prevDoneByName,
+      });
+      t.set('doneAt', undefined);
+      t.set('doneBy', undefined);
+      t.doneByName = '';
+    }
+    ob.markModified('tasks');
+    await ob.save();
+    await audit(req, nextDone ? 'Onboarding task completed' : 'Onboarding task reopened', 'Onboarding', id, {
+      task: t.title,
+      ...(b.reason ? { reason: b.reason.trim() } : {}),
+    });
+  } else if (b.remarks !== undefined) {
+    await ob.save();
+  }
+  const obj = ob.toObject();
+  res.json({
+    ...obj,
+    progress: { done: obj.tasks.filter((x) => x.doneAt).length, total: obj.tasks.length },
+  });
 };
 
 /** POST /api/v1/talent/onboarding/:id/tasks */
 export const postOnboardingByIdTasks: RequestHandler = async (req, res) => {
   const id = parse(objectId, req.params.id);
-  const b = parse(z.object({ title: reqStr(200), owner: z.enum(['HR', 'Employee', 'Manager', 'IT', 'Finance']), dueDate: dateStr.optional() }), req.body);
+  const b = parse(
+    z.object({
+      title: reqStr(200),
+      description: str(500).optional(),
+      remarks: str(500).optional(),
+      owner: z.enum(['HR', 'Employee', 'Manager', 'IT', 'Finance']),
+      dueDate: dateStr.optional(),
+      requiresDocument: z.boolean().optional().default(false),
+    }),
+    req.body,
+  );
   const ob = await Onboarding.findById(id);
   if (!ob) throw notFound('Onboarding');
   ob.tasks.push(b as any);
   await ob.save();
+  const added = ob.tasks[ob.tasks.length - 1];
+  if (b.owner === 'Employee' && added) {
+    await notifyOnboardingTaskAssigned({
+      onboardingId: ob._id,
+      taskId: added._id,
+      employeeId: ob.employeeId,
+      taskTitle: b.title,
+      dueDate: b.dueDate,
+      assignerName: ctx(req).displayName,
+    });
+  }
   await audit(req, 'Onboarding task added', 'Onboarding', id, { task: b.title });
   res.json(ob.toObject());
+};
+
+/** POST /api/v1/talent/onboarding/:id/tasks/:taskId/document */
+export const postOnboardingTaskDocument: RequestHandler = async (req, res) => {
+  const c = ctx(req);
+  const id = parse(objectId, req.params.id);
+  const taskId = parse(objectId, req.params.taskId);
+  const b = parse(
+    z.object({
+      filename: reqStr(200),
+      contentType: z.enum(['application/pdf', 'image/jpeg', 'image/png', 'image/webp']),
+      size: z.number().int().min(1).max(5 * 1024 * 1024, 'Document must be 5 MB or smaller.'),
+      dataBase64: z.string().min(4).max(7_500_000, 'Document exceeds 5 MB limit.'),
+    }),
+    req.body,
+  );
+  const ob = await Onboarding.findById(id);
+  if (!ob) throw notFound('Onboarding');
+  if (!isHR(c) && !isSelf(c, ob.employeeId)) throw forbidden('Only the employee or HR can upload a document for this task.');
+  const t: any = ob.tasks.id(taskId);
+  if (!t) throw notFound('Task');
+
+  t.submittedDocument = {
+    filename: b.filename,
+    contentType: b.contentType,
+    size: b.size,
+    dataBase64: b.dataBase64,
+    submittedAt: new Date(),
+    submittedBy: c.userId,
+    verifiedAt: undefined,
+    verifiedBy: undefined,
+    verifiedByName: '',
+  };
+  t.history = t.history || [];
+  t.history.push({
+    action: 'document_submitted',
+    at: new Date(),
+    byUserId: c.userId,
+    byName: c.displayName,
+    reason: b.filename,
+  });
+  ob.markModified('tasks');
+  await ob.save();
+  await audit(req, 'Onboarding document submitted', 'Onboarding', id, { task: t.title, filename: b.filename });
+  res.json({ ok: true, filename: b.filename });
+};
+
+/** GET /api/v1/talent/onboarding/:id/tasks/:taskId/document */
+export const getOnboardingTaskDocument: RequestHandler = async (req, res) => {
+  const c = ctx(req);
+  const id = parse(objectId, req.params.id);
+  const taskId = parse(objectId, req.params.taskId);
+  const ob = await Onboarding.findById(id).lean();
+  if (!ob) throw notFound('Onboarding');
+  if (!isHR(c) && !isSelf(c, ob.employeeId)) throw forbidden('Only the employee or HR can view this document.');
+  const t: any = (ob.tasks as any[]).find((x) => String(x._id) === taskId);
+  if (!t || !t.submittedDocument?.dataBase64) throw notFound('Document');
+  res.json({
+    filename: t.submittedDocument.filename,
+    contentType: t.submittedDocument.contentType,
+    dataBase64: t.submittedDocument.dataBase64,
+  });
+};
+
+/** POST /api/v1/talent/onboarding/:id/tasks/:taskId/verify-document */
+export const postOnboardingTaskVerifyDocument: RequestHandler = async (req, res) => {
+  const c = ctx(req);
+  const id = parse(objectId, req.params.id);
+  const taskId = parse(objectId, req.params.taskId);
+  const ob = await Onboarding.findById(id);
+  if (!ob) throw notFound('Onboarding');
+  const t: any = ob.tasks.id(taskId);
+  if (!t) throw notFound('Task');
+  if (!t.submittedDocument?.submittedAt) throw unprocessable('No document has been submitted for this task yet.');
+  t.submittedDocument.verifiedAt = new Date();
+  t.submittedDocument.verifiedBy = c.userId;
+  t.submittedDocument.verifiedByName = c.displayName;
+  t.history = t.history || [];
+  t.history.push({
+    action: 'document_verified',
+    at: new Date(),
+    byUserId: c.userId,
+    byName: c.displayName,
+    reason: t.submittedDocument.filename,
+  });
+  ob.markModified('tasks');
+  await ob.save();
+  await audit(req, 'Onboarding document verified', 'Onboarding', id, { task: t.title, filename: t.submittedDocument.filename });
+  res.json({ ok: true });
 };
 
 /** PATCH /api/v1/talent/onboarding/:id/tasks/:taskId */
@@ -347,7 +573,18 @@ export const patchOnboardingByIdTasksByTaskId: RequestHandler = async (req, res)
   if (!ob) throw notFound('Onboarding');
   const t = ob.tasks.id(parse(objectId, req.params.taskId));
   if (!t) throw notFound('Task');
-  const b = parse(z.object({ dueDate: dateStr.optional(), owner: z.enum(['HR', 'Employee', 'Manager', 'IT', 'Finance']).optional(), remove: z.boolean().optional() }), req.body);
+  const b = parse(
+    z.object({
+      title: reqStr(200).optional(),
+      description: str(500).optional(),
+      remarks: str(500).optional(),
+      dueDate: dateStr.optional(),
+      owner: z.enum(['HR', 'Employee', 'Manager', 'IT', 'Finance']).optional(),
+      requiresDocument: z.boolean().optional(),
+      remove: z.boolean().optional(),
+    }),
+    req.body,
+  );
   if (b.remove) t.deleteOne();
   else Object.assign(t, Object.fromEntries(Object.entries(b).filter(([, v]) => v !== undefined)));
   await ob.save();

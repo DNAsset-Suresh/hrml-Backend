@@ -10,6 +10,8 @@ export const FILE_TYPES: Record<string, string[]> = {
   document: ['application/pdf', 'image/jpeg', 'image/png'],
   case: ['application/pdf', 'image/jpeg', 'image/png'],
   logo: ['image/png', 'image/jpeg'],
+  work_report: ['application/pdf', 'image/jpeg', 'image/png'],
+  exit: ['application/pdf', 'image/jpeg', 'image/png'],
 };
 export const MAX_FILE_BYTES = 5 * 1024 * 1024;
 
@@ -29,6 +31,7 @@ export async function canDownload(c: AuthContext, f: any) {
     return isSelf(c, k.requesterId) || (isHR(c) && c.permissions.includes('cases'));
   }
   if (f.purpose === 'resume') return isHR(c) && !!(await Candidate.exists({ resumeFileId: f._id }));
+  if (f.purpose === 'exit') return isHR(c) || isSelf(c, f.ownerEmployeeId);
   if (f.purpose === 'logo') return true;
   return isHR(c) || isSelf(c, f.ownerEmployeeId);
 }

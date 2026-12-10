@@ -23,6 +23,10 @@ talentRouter.post('/offers/:id/send-email', requireRole('hr'), controller.postOf
 talentRouter.get('/offers/:id/pdf', requireRole('hr'), controller.getOffersByIdPdf);
 talentRouter.post('/offers/:id/status', requireRole('hr'), controller.postOffersByIdStatus);
 talentRouter.get('/onboarding', controller.getOnboarding);
+talentRouter.get('/onboarding/employee/:employeeId', controller.getOnboardingByEmployee);
 talentRouter.post('/onboarding/:id/tasks/:taskId', controller.postOnboardingByIdTasksByTaskId);
+talentRouter.post('/onboarding/:id/tasks/:taskId/document', controller.postOnboardingTaskDocument);
+talentRouter.get('/onboarding/:id/tasks/:taskId/document', controller.getOnboardingTaskDocument);
+talentRouter.post('/onboarding/:id/tasks/:taskId/verify-document', requireRole('hr'), controller.postOnboardingTaskVerifyDocument);
 talentRouter.post('/onboarding/:id/tasks', requireRole('hr'), controller.postOnboardingByIdTasks);
 talentRouter.patch('/onboarding/:id/tasks/:taskId', requireRole('hr'), controller.patchOnboardingByIdTasksByTaskId);

@@ -6,3 +6,4 @@ export const dashboardRouter = Router();
 dashboardRouter.use(requireAuth);
 dashboardRouter.get('/dashboard', controller.getDashboard);
 dashboardRouter.get('/analytics', requireRole('hr'), controller.getAnalytics);
+dashboardRouter.get('/team/summary', requireRole('hr', 'manager'), controller.getTeamSummary);

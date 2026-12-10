@@ -1,16 +1,19 @@
 import type { RequestHandler } from 'express';
 import { describeEnv, loadEnv } from '../config/env.js';
-import { Attendance, AuditEvent, Employee, Expense, Leave, PayrollLine, Settings } from '../models/index.js';
+import { ctx } from '../middleware/context.js';
+import { Attendance, AuditEvent, Employee, Expense, HrPolicy, Leave, PayrollLine, Settings } from '../models/index.js';
+import { POLICY_CATEGORIES } from '../models/system.js';
 import { audit } from '../services/audit.js';
 import { createEmployeeRecords } from '../services/employees.js';
+import { notifyPolicyPublished } from '../services/notifications.js';
 import { getSettings } from '../services/settings.js';
 import { withTxn } from '../services/txn.js';
-import { badRequest } from '../utils/errors.js';
+import { badRequest, notFound } from '../utils/errors.js';
 import { mask } from '../utils/mask.js';
 import { formatINR } from '../utils/money.js';
 import { todayIST } from '../utils/dates.js';
 import { importRow } from '../validators/admin.validators.js';
-import { dateStr, parse, reqStr, str, z } from '../validators/common.js';
+import { dateStr, objectId, parse, reqStr, str, z } from '../validators/common.js';
 import {
   confirmAndExecuteImport,
   createExcelWorkbook,
@@ -232,7 +235,7 @@ export const postImportConfirm: RequestHandler = async (req, res) => {
   res.json(result);
 };
 
-/** Universal export endpoint for employees, attendance, leave, payroll, or expenses in xlsx, pdf, or csv
+/** Universal export endpoint for employees, attendance, d, payroll, or expenses in xlsx, pdf, or csv
  * GET /api/v1/admin/export/:module
  */
 export const getExportModule: RequestHandler = async (req, res) => {
@@ -293,10 +296,23 @@ export const getExportModule: RequestHandler = async (req, res) => {
       Employee.find({}, { code: 1, name: 1, dept: 1 }).lean(),
     ]);
     const empMap = new Map(emps.map((e) => [String(e._id), e]));
-    headers = ['Date', 'Employee Code', 'Employee Name', 'Department', 'In Time', 'Out Time', 'Mode', 'Status'];
-    rows = atts.map((a) => {
+    headers = ['Date', 'Employee Code', 'Employee Name', 'Department', 'In Time', 'Out Time', 'Mode', 'Status', 'Work Location', 'Distance (m)', 'GPS Status', 'GPS Review'];
+    rows = atts.map((a: any) => {
       const emp = empMap.get(String(a.employeeId));
-      return [a.date, emp?.code || '', emp?.name || '', emp?.dept || '', a.inTime || '', a.outTime || '', a.mode || '', a.status || ''];
+      return [
+        a.date,
+        emp?.code || '',
+        emp?.name || '',
+        emp?.dept || '',
+        a.inTime || '',
+        a.outTime || '',
+        a.mode || '',
+        a.status || '',
+        a.workLocationSnapshot?.name || '',
+        a.distanceMeters ?? '',
+        a.gpsStatus || '',
+        a.gpsReview?.status || '',
+      ];
     });
     totals = { Date: 'Total Records', 'Employee Code': rows.length };
   } else if (mod === 'leave') {
@@ -390,4 +406,71 @@ export const getExportModule: RequestHandler = async (req, res) => {
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', `attachment; filename="${mod}-${todayIST()}.csv"`);
   res.send('﻿' + csv);
+};
+
+// ---------------- HR Policies & Acknowledgements ----------------
+
+/** GET /api/v1/admin/policies */
+export const getPolicies: RequestHandler = async (req, res) => {
+  const c = ctx(req);
+  const [items, activeCount] = await Promise.all([
+    HrPolicy.find({ active: true }).sort({ effectiveFrom: -1, createdAt: -1 }).lean(),
+    Employee.countDocuments({ status: { $nin: ['Exited', 'Inactive'] } }),
+  ]);
+  res.json({
+    items: items.map((p: any) => {
+      const acks = p.acknowledgements || [];
+      const acknowledgedByMe = c.employeeId
+        ? acks.some((a: any) => String(a.employeeId) === String(c.employeeId) && a.version === p.version)
+        : false;
+      return {
+        ...p,
+        id: String(p._id),
+        acknowledgedCount: acks.filter((a: any) => a.version === p.version).length,
+        totalEmployees: activeCount,
+        acknowledgedByMe,
+      };
+    }),
+  });
+};
+
+/** POST /api/v1/admin/policies */
+export const postPolicy: RequestHandler = async (req, res) => {
+  const c = ctx(req);
+  const b = parse(
+    z.object({
+      title: reqStr(160),
+      category: z.enum(POLICY_CATEGORIES).default('HR Policy'),
+      version: reqStr(20).default('1.0'),
+      effectiveFrom: dateStr,
+      summary: str(500).optional().default(''),
+      content: reqStr(12000),
+      requiresAcknowledgement: z.boolean().default(true),
+    }),
+    req.body,
+  );
+  const p = await HrPolicy.create({ ...b, createdBy: c.userId });
+  await audit(req, 'HR policy published', 'HrPolicy', p._id, { title: b.title, version: b.version });
+  if (b.requiresAcknowledgement) {
+    await notifyPolicyPublished({ policyId: p._id, title: b.title, version: b.version, senderUserId: c.userId });
+  }
+  res.status(201).json({ ...p.toObject(), id: String(p._id) });
+};
+
+/** POST /api/v1/admin/policies/:id/acknowledge */
+export const postPolicyAcknowledge: RequestHandler = async (req, res) => {
+  const c = ctx(req);
+  if (!c.employeeId) throw badRequest('Only linked employee accounts can acknowledge policies.');
+  const id = parse(objectId, req.params.id);
+  const p = await HrPolicy.findById(id);
+  if (!p || !p.active) throw notFound('Policy');
+  const already = (p.acknowledgements || []).some(
+    (a: any) => String(a.employeeId) === String(c.employeeId) && a.version === p.version,
+  );
+  if (!already) {
+    p.acknowledgements.push({ employeeId: c.employeeId, acknowledgedAt: new Date(), version: p.version } as any);
+    await p.save();
+    await audit(req, 'HR policy acknowledged', 'HrPolicy', p._id, { version: p.version });
+  }
+  res.json({ ok: true, id: String(p._id), acknowledgedByMe: true });
 };

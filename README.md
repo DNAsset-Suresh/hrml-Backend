@@ -18,6 +18,8 @@ Copy `.env.example` to `.env` and fill in the required environment variables:
 - `SESSION_SECRET`: Random secret string (32+ characters)
 - `PORT`: Port number (default `5000`)
 - `APP_ORIGIN`: Allowed client origin (e.g. `http://localhost:5173`)
+- `GPS_MAX_ACCURACY_METERS`: Accuracy threshold in metres above which punches are flagged for HR review (default `150`)
+- `GPS_HARD_MAX_ACCURACY_METERS`: Maximum accepted GPS accuracy in metres before rejecting a reading (default `1000`)
 
 ### 3. Scripts
 

@@ -1,9 +1,10 @@
 import type { RequestHandler } from 'express';
 import { ctx } from '../middleware/context.js';
-import { Expense } from '../models/index.js';
+import { Employee, Expense } from '../models/index.js';
 import { assertCanDecide, assertCanView, isSelf, scopeFilter } from '../services/access.js';
 import { audit } from '../services/audit.js';
 import { assertAttachable } from '../services/files.js';
+import { createNotification } from '../services/notifications.js';
 import { getSettings } from '../services/settings.js';
 import { addDays, todayIST } from '../utils/dates.js';
 import { badRequest, conflict, forbidden, notFound } from '../utils/errors.js';
@@ -47,6 +48,34 @@ export const postRoot: RequestHandler = async (req, res) => {
   if (!receiptFileId) warnings.push('No receipt attached.');
   const x = await Expense.create(<any>{ employeeId: c.employeeId, category: b.category, date: b.date, amountPaise, description: b.description, receiptFileId, warnings, status: 'Submitted' });
   await audit(req, 'Expense submitted', 'Expense', x._id, { amountPaise, category: b.category });
+  const emp = await Employee.findById(c.employeeId, { name: 1, managerId: 1 }).lean();
+  if (emp?.managerId) {
+    await createNotification({
+      recipientEmployeeId: emp.managerId,
+      type: 'hr_update',
+      title: 'New Expense Claim Submitted',
+      message: `${emp.name} submitted a ${b.category} claim for ${formatINR(amountPaise)}.`,
+      relatedEntity: 'Expense',
+      relatedId: String(x._id),
+      actionUrl: '/expenses',
+      dedupeKey: `expense_submit:${String(x._id)}:${String(emp.managerId)}`,
+    });
+  } else {
+    const hrs = await Employee.find({ role: 'hr', status: { $nin: ['Exited', 'Inactive'] } }, { _id: 1 }).lean();
+    for (const h of hrs) {
+      if (String(h._id) === String(c.employeeId)) continue;
+      await createNotification({
+        recipientEmployeeId: h._id,
+        type: 'hr_update',
+        title: 'New Expense Claim Submitted',
+        message: `${emp?.name || c.displayName} submitted a ${b.category} claim for ${formatINR(amountPaise)}.`,
+        relatedEntity: 'Expense',
+        relatedId: String(x._id),
+        actionUrl: '/expenses',
+        dedupeKey: `expense_submit:${String(x._id)}:${String(h._id)}`,
+      });
+    }
+  }
   res.status(201).json(x.toObject());
 };
 
@@ -85,6 +114,19 @@ export const postByIdByAction: RequestHandler = async (req, res) => {
     if (!upd) throw conflict('This claim has already been decided.');
   }
   await audit(req, `Expense ${action}`, 'Expense', id, { reason: b.reason, reference: b.reference });
+  if (action !== 'cancel' && !isSelf(c, x.employeeId)) {
+    const label = action === 'approve' ? 'Approved' : action === 'reject' ? 'Rejected' : 'Marked Paid';
+    await createNotification({
+      recipientEmployeeId: x.employeeId,
+      type: 'hr_update',
+      title: `Expense Claim ${label}`,
+      message: `Your ${x.category} claim (${formatINR(x.amountPaise)}) was ${label.toLowerCase()} by ${c.displayName}${b.reason ? `: ${b.reason}` : b.reference ? ` (Ref: ${b.reference})` : '.'}`,
+      relatedEntity: 'Expense',
+      relatedId: id,
+      actionUrl: '/expenses',
+      dedupeKey: `expense_${action}:${id}`,
+    });
+  }
   res.json(upd.toObject());
 };
 

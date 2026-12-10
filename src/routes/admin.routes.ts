@@ -14,3 +14,6 @@ adminRouter.post('/import/employees', requireRole('hr'), controller.postImportEm
 adminRouter.post('/import/extract', requireRole('hr'), controller.postImportExtract);
 adminRouter.post('/import/preview', requireRole('hr'), controller.postImportPreview);
 adminRouter.post('/import/confirm', requireRole('hr'), controller.postImportConfirm);
+adminRouter.get('/policies', controller.getPolicies);
+adminRouter.post('/policies', requireRole('hr'), controller.postPolicy);
+adminRouter.post('/policies/:id/acknowledge', controller.postPolicyAcknowledge);

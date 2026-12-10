@@ -24,7 +24,7 @@ export async function previewSettlement(exitId: string) {
   if (!x) throw notFound('Exit');
   const e = await Employee.findById(x.employeeId).lean();
   if (!e) throw notFound('Employee');
-  const lwd = x.lwd || x.proposedLwd;
+  const lwd = x.actualLwd || x.lwd || x.proposedLwd;
   if (!lwd) throw unprocessable('Set the last working day first.');
   const settings = await getSettings();
   const rules = (await rulesFor(lwd)).rules;
@@ -61,20 +61,60 @@ export async function previewSettlement(exitId: string) {
   const claims = await Expense.find({ employeeId: e._id, status: 'Approved', 'payment.via': { $exists: false } }, { _id: 1, amountPaise: 1, reservedByRunId: 1 }).lean();
   const reimbursements = claims.reduce((s, c) => s + c.amountPaise, 0);
   const assets = await Asset.find({ assignedTo: e._id }).lean();
-  const net = salary - deductions + encashment + g.amountPaise + reimbursements - noticeRecovery;
+  const adj = (x as any).settlementAdjustments || {};
+  const arrearsPaise = Math.max(0, Number(adj.arrearsPaise) || 0);
+  const incentivesPaise = Math.max(0, Number(adj.incentivesPaise) || 0);
+  const advancesLoansPaise = Math.max(0, Number(adj.advancesLoansPaise) || 0);
+  const assetRecoveryPaise = Math.max(0, Number(adj.assetRecoveryPaise) || 0);
+  const otherAdjustmentsPaise = Number(adj.otherAdjustmentsPaise) || 0;
+  const otherAdjustmentsNote = String(adj.otherAdjustmentsNote || '');
+  const effectiveNoticeRecovery =
+    typeof adj.noticeRecoveryOverridePaise === 'number' && adj.noticeRecoveryOverridePaise >= 0
+      ? adj.noticeRecoveryOverridePaise
+      : noticeRecovery;
+  const lopDaysTotal = months.reduce((s, m) => s + (m.lopDays || 0), 0);
+  const net =
+    salary -
+    deductions +
+    encashment +
+    g.amountPaise +
+    reimbursements +
+    arrearsPaise +
+    incentivesPaise +
+    otherAdjustmentsPaise -
+    effectiveNoticeRecovery -
+    advancesLoansPaise -
+    assetRecoveryPaise;
   return {
     exit: x,
-    employee: { id: String(e._id), code: e.code, name: e.name, doj: e.doj },
+    employee: { id: String(e._id), code: e.code, name: e.name, dept: e.dept, designation: e.designation, doj: e.doj },
     lwd,
     salaryFrom,
     salaryMonths: months,
     salaryCoverage: coverage,
     salaryPaise: salary,
     salaryDeductionsPaise: deductions,
+    lopDaysTotal,
     leaveEncashment: { elDays, amountPaise: encashment, basis: 'EL balance x monthly basic / 26' },
     gratuity: g,
-    notice: { requiredDays: required, servedDays: served, shortfallDays: shortfall, waived: !!x.noticeWaived, recoveryPaise: noticeRecovery },
+    notice: {
+      requiredDays: required,
+      servedDays: served,
+      shortfallDays: shortfall,
+      waived: !!x.noticeWaived,
+      recoveryPaise: effectiveNoticeRecovery,
+      calculatedRecoveryPaise: noticeRecovery,
+    },
     reimbursements: { claimIds: claims.map((c) => String(c._id)), amountPaise: reimbursements },
+    adjustments: {
+      arrearsPaise,
+      incentivesPaise,
+      advancesLoansPaise,
+      assetRecoveryPaise,
+      otherAdjustmentsPaise,
+      otherAdjustmentsNote,
+      noticeRecoveryOverridePaise: adj.noticeRecoveryOverridePaise,
+    },
     pendingAssets: assets.map((a) => ({ id: String(a._id), code: a.code, type: a.type, serial: a.serial })),
     netPaise: net,
     structure: st,
@@ -95,9 +135,32 @@ export async function settle(req: Request, exitId: string) {
 
   return withTxn(async (session) => {
     const snapshot = { ...pv, exit: undefined, settledAt: new Date().toISOString() };
+    const now = new Date();
     const upd = await Exit.findOneAndUpdate(
       { _id: exitId, status: 'Approved', settlement: null },
-      { status: 'Settled', settlement: snapshot, settledAt: new Date(), settledBy: c.userId },
+      {
+        status: 'Settled',
+        approvalStatus: 'Approved',
+        processStatus: 'Closed',
+        settlement: snapshot,
+        settledAt: now,
+        settledBy: c.userId,
+        'settlementPayment.status': 'Approved',
+        'settlementPayment.approvedAt': now,
+        'settlementPayment.approvedBy': c.userId,
+        $push: {
+          approvalHistory: {
+            action: 'Full & Final Settlement Approved & Closed',
+            by: c.userId,
+            byName: c.displayName,
+            role: c.role,
+            at: now,
+            note: `Net payable ${pv.netPaise} paise`,
+            fromStatus: pv.exit.processStatus || 'F&F Pending',
+            toStatus: 'Closed',
+          },
+        },
+      },
       { session, returnDocument: 'after' },
     );
     if (!upd) throw conflict('This separation was already settled.');

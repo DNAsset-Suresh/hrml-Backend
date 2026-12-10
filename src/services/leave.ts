@@ -5,6 +5,7 @@ import { getSettings } from './settings.js';
 import { loadCalendar, workingDays } from './calendar.js';
 import { withTxn } from './txn.js';
 import { audit } from './audit.js';
+import { notifyLeaveDecision } from './notifications.js';
 import { assertCanDecide, isHR, isSelf } from './access.js';
 import { badRequest, conflict, forbidden, notFound, unprocessable } from '../utils/errors.js';
 import { todayIST } from '../utils/dates.js';
@@ -87,11 +88,39 @@ export async function decideLeave(req: Request, id: string, approve: boolean, re
   if (!approve && !reason) throw badRequest('Give a reason when rejecting.');
   const upd = await Leave.findOneAndUpdate(
     { _id: id, status: 'Pending' },
-    { status: approve ? 'Approved' : 'Rejected', reviewerId: c.userId, decidedAt: new Date(), decisionReason: reason || '' },
+    {
+      status: approve ? 'Approved' : 'Rejected',
+      reviewerId: c.userId,
+      decidedAt: new Date(),
+      decisionReason: reason || '',
+      $push: {
+        history: {
+          action: approve ? 'Approved' : 'Rejected',
+          by: c.userId,
+          byName: c.displayName,
+          role: c.role,
+          at: new Date(),
+          note: reason || '',
+          fromStatus: 'Pending',
+          toStatus: approve ? 'Approved' : 'Rejected',
+        },
+      },
+    },
     { returnDocument: 'after' },
   );
   if (!upd) throw conflict('This request has already been decided or cancelled.');
   await audit(req, approve ? 'Leave approved' : 'Leave rejected', 'Leave', id, { reason });
+  await notifyLeaveDecision({
+    leaveId: upd._id,
+    employeeId: upd.employeeId,
+    leaveType: upd.type,
+    from: upd.from,
+    to: upd.to,
+    approved: approve,
+    reason,
+    reviewerName: c.displayName,
+    reviewerRole: c.role,
+  });
   return upd.toObject();
 }
 
@@ -114,5 +143,53 @@ export async function cancelLeave(req: Request, id: string) {
   const upd = await Leave.findOneAndUpdate({ _id: id, status: lv.status }, { status: 'Cancelled', decidedAt: new Date() }, { returnDocument: 'after' });
   if (!upd) throw conflict('This request changed. Refresh and try again.');
   await audit(req, 'Leave cancelled', 'Leave', id, {});
+  return upd.toObject();
+}
+
+export async function reconsiderLeave(req: Request, id: string, reason?: string) {
+  const c = ctx(req);
+  if (!isHR(c)) throw forbidden('Only HR admins can reconsider rejected leave requests.');
+  const lv = await Leave.findById(id).lean();
+  if (!lv) throw notFound('Leave request');
+  if (isSelf(c, lv.employeeId)) throw forbidden('You cannot reconsider your own leave request.');
+  if (lv.status !== 'Rejected') throw conflict('Only rejected leave requests can be reconsidered.');
+
+  const now = new Date();
+  const upd = await Leave.findOneAndUpdate(
+    { _id: id, status: 'Rejected' },
+    {
+      status: 'Pending',
+      $push: {
+        history: {
+          action: 'Reconsidered',
+          by: c.userId,
+          byName: c.displayName,
+          role: c.role,
+          at: now,
+          note: reason || '',
+          fromStatus: 'Rejected',
+          toStatus: 'Pending',
+        },
+      },
+    },
+    { returnDocument: 'after' },
+  );
+  if (!upd) throw conflict('This leave request has already been updated.');
+  await audit(req, 'Leave reconsidered', 'Leave', id, { reason: reason || '', previousReason: lv.decisionReason || '' });
+  try {
+    const { createNotification } = await import('./notifications.js');
+    await createNotification({
+      recipientEmployeeId: upd.employeeId,
+      type: 'leave_decision',
+      title: 'Leave Request Reopened for Review',
+      message: `Your ${upd.type} leave request (${upd.from} to ${upd.to}) was reopened for review by ${c.displayName}.${reason ? ` Note: ${reason}` : ''}`,
+      relatedEntity: 'Leave',
+      relatedId: String(upd._id),
+      actionUrl: '/leave',
+      dedupeKey: `leave-reconsider:${upd._id}:${now.getTime()}`,
+    });
+  } catch {
+    // Non-blocking notification
+  }
   return upd.toObject();
 }

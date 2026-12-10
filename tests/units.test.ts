@@ -5,6 +5,7 @@ import { DEFAULT_RULES, esiFor, gratuityFor, pfFor, structureFor } from '../src/
 import { ConfigError, loadEnv } from '../src/config/env.js';
 import { mask, scrub } from '../src/utils/mask.js';
 import { mobilePhone } from '../src/validators/common.js';
+import { createSchema, updateSchema } from '../src/validators/employees.validators.js';
 
 describe('money in paise', () => {
   it('rounds to whole rupees and formats in Indian grouping', () => {
@@ -26,7 +27,12 @@ describe('dates in IST', () => {
 });
 
 describe('statutory defaults', () => {
-  const st = structureFor(DEFAULT_RULES, 120000000, { basicPct: 40, hraPctOfBasic: 50 });
+  const ACTIVE_RULES = {
+    ...DEFAULT_RULES,
+    pf: { ...DEFAULT_RULES.pf, enabled: true },
+    esi: { ...DEFAULT_RULES.esi, enabled: true },
+  };
+  const st = structureFor(ACTIVE_RULES, 120000000, { basicPct: 40, hraPctOfBasic: 50 });
   it('builds a ₹12 L structure with employer PF inside CTC', () => {
     expect(st.monthlyPaise).toBe(10000000);
     expect(st.basic).toBe(4000000);
@@ -35,9 +41,9 @@ describe('statutory defaults', () => {
     expect(st.basic + st.hra + st.special).toBe(st.gross);
   });
   it('caps PF wages at the ceiling and applies ESI only under the wage ceiling', () => {
-    expect(pfFor(DEFAULT_RULES, 4000000).employee).toBe(180000);
-    expect(esiFor(DEFAULT_RULES, 2000000, 2000000).applies).toBe(true);
-    expect(esiFor(DEFAULT_RULES, 2200000, 2200000).applies).toBe(false);
+    expect(pfFor(ACTIVE_RULES, 4000000).employee).toBe(180000);
+    expect(esiFor(ACTIVE_RULES, 2000000, 2000000).applies).toBe(true);
+    expect(esiFor(ACTIVE_RULES, 2200000, 2200000).applies).toBe(false);
   });
   it('requires five years for gratuity and counts six months or more as a year', () => {
     expect(gratuityFor(DEFAULT_RULES, '2022-01-01', '2026-06-30', 3000000).eligible).toBe(false);
@@ -71,5 +77,26 @@ describe('configuration and secrets', () => {
     expect(mobilePhone.parse('+91 84898-01520')).toBe('8489801520');
     expect(mobilePhone.parse('')).toBe('');
     expect(() => mobilePhone.parse('12345')).toThrow(/10-digit Indian number/);
+  });
+
+  it('validates probationMonths as number or numeric string without coercing empty string to 0', () => {
+    const baseCreate = {
+      name: 'Test User',
+      email: 'test@example.com',
+      phone: '9876543210',
+      dept: 'Engineering',
+      designation: 'Developer',
+      role: 'employee',
+      state: 'Tamil Nadu',
+      doj: '2026-10-01',
+      ctc: 600000,
+    };
+    expect(createSchema.parse({ ...baseCreate, probationMonths: '6' }).probationMonths).toBe(6);
+    expect(createSchema.parse({ ...baseCreate, probationMonths: '0' }).probationMonths).toBe(0);
+    expect(createSchema.parse({ ...baseCreate, probationMonths: '' }).probationMonths).toBeUndefined();
+    expect(updateSchema.parse({ probationMonths: '12' }).probationMonths).toBe(12);
+    expect(updateSchema.parse({ probationMonths: '' }).probationMonths).toBeUndefined();
+    expect(() => updateSchema.parse({ probationMonths: 'abc' })).toThrow();
+    expect(() => updateSchema.parse({ probationMonths: '40' })).toThrow();
   });
 });
