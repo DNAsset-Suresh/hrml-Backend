@@ -11,7 +11,10 @@ growthRouter.patch('/performance/goals/:id', controller.patchPerformanceGoalsByI
 growthRouter.delete('/performance/goals/:id', controller.deletePerformanceGoalsById);
 growthRouter.post('/performance/:action', controller.postPerformanceByAction);
 growthRouter.get('/learning/courses', controller.getLearningCourses);
+growthRouter.get('/learning/courses/:id', controller.getLearningCourseById);
 growthRouter.post('/learning/courses', requireRole('hr'), controller.postLearningCourses);
+growthRouter.patch('/learning/courses/:id', requireRole('hr'), controller.patchLearningCoursesById);
+growthRouter.delete('/learning/courses/:id', requireRole('hr'), controller.deleteLearningCoursesById);
 growthRouter.post('/learning/courses/:id/assign', requireRole('hr'), controller.postLearningCoursesByIdAssign);
 growthRouter.post('/learning/courses/:id/enroll', requireEmployee, controller.postLearningCoursesByIdEnroll);
 growthRouter.post('/learning/enrollments/:id/complete', controller.postLearningEnrollmentsByIdComplete);

@@ -9,8 +9,10 @@ const userSchema = new Schema(
     employeeId: { type: ObjectId, ref: 'Employee', default: null },
     displayName: { type: String, required: true },
     status: { type: String, enum: ['invited', 'active', 'disabled'], default: 'invited' },
-    // Extra, explicitly granted capabilities. 'cases' = may read confidential helpdesk/POSH cases.
+    // Extra, explicitly granted capabilities. 'cases' = confidential cases, 'super_admin' = manages HR admin permissions.
     permissions: { type: [String], default: [] },
+    // Granular per-category permissions for HR Admin accounts (undefined = unrestricted legacy/Super Admin).
+    modulePermissions: { type: Schema.Types.Mixed, default: undefined },
     invite: { tokenHash: String, expiresAt: Date },
     passwordChangedAt: Date,
     lastLoginAt: Date,

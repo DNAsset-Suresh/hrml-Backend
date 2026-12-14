@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import { Session, User } from '../models/index.js';
 import { loadEnv } from '../config/env.js';
 import { forbidden, unauthorized } from '../utils/errors.js';
-import type { Role } from '../models/common.js';
+import type { ModulePermissions, PermissionAction, PermissionModule, Role } from '../models/common.js';
 import './context.js';
 
 export const COOKIE = 'hrms_sid';
@@ -29,6 +29,9 @@ export async function loadSession(req: Request, _res: Response, next: NextFuncti
   }
   // Touch at most once a minute to limit writes.
   if (Date.now() - s.lastSeenAt.getTime() > 60_000) await Session.updateOne({ _id: s._id }, { lastSeenAt: new Date() });
+  const modPerms = (u as any).modulePermissions as ModulePermissions | undefined;
+  const perms = u.permissions ?? [];
+  const isSuper = u.role === 'hr' && (perms.includes('super_admin') || modPerms === undefined);
   req.auth = {
     userId: u._id,
     sessionId: s._id,
@@ -36,7 +39,9 @@ export async function loadSession(req: Request, _res: Response, next: NextFuncti
     email: u.email,
     displayName: u.displayName,
     employeeId: (u.employeeId as any) ?? null,
-    permissions: u.permissions ?? [],
+    permissions: perms,
+    modulePermissions: modPerms,
+    isSuperAdmin: isSuper,
     csrfToken: s.csrfToken,
   };
   next();
@@ -64,6 +69,25 @@ export const requireRole =
     if (!roles.includes(req.auth.role)) return next(forbidden());
     next();
   };
+
+/** Checks granular HR Admin permission when modulePermissions is configured on the account. */
+export const requirePermission =
+  (mod: PermissionModule, action: PermissionAction) =>
+  (req: Request, _res: Response, next: NextFunction) => {
+    if (!req.auth) return next(unauthorized());
+    if (req.auth.role === 'hr' && !req.auth.isSuperAdmin && req.auth.modulePermissions) {
+      if (!req.auth.modulePermissions?.[mod]?.[action]) {
+        return next(forbidden(`Missing "${mod}:${action}" permission.`));
+      }
+    }
+    next();
+  };
+
+export function requireSuperAdmin(req: Request, _res: Response, next: NextFunction) {
+  if (!req.auth) return next(unauthorized());
+  if (!req.auth.isSuperAdmin) return next(forbidden('Only a Super Admin can configure HR Admin permissions.'));
+  next();
+}
 
 export const requireEmployee = (req: Request, _res: Response, next: NextFunction) => {
   if (!req.auth?.employeeId) return next(forbidden('This action needs an employee profile linked to your account.'));

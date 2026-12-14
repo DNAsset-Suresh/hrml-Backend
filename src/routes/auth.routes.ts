@@ -12,5 +12,6 @@ export const usersRouter = Router();
 usersRouter.use(requireAuth, requireRole('hr'));
 usersRouter.get('/', controller.getRoot);
 usersRouter.post('/', controller.postCreateUser);
+usersRouter.post('/provision', controller.postProvisionUser);
 usersRouter.post('/:id/invite', controller.postByIdInvite);
 usersRouter.patch('/:id', controller.patchById);

@@ -213,3 +213,37 @@ export async function sendOfferLetter(params: {
     return { ok: false, status: 'failed', error: err.message || 'SMTP delivery failed' };
   }
 }
+
+export async function sendRecruitmentEmail(params: {
+  to: string;
+  subject: string;
+  bodyText: string;
+}): Promise<SendResult> {
+  const env = loadEnv();
+  const transporter = getMailTransporter();
+  if (!transporter) {
+    return {
+      ok: false,
+      status: 'not_configured',
+      note: 'SMTP is not configured on this server; notification logged internally only.',
+    };
+  }
+  const safeHtml = params.bodyText
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/\n/g, '<br/>');
+  try {
+    const res = await transporter.sendMail({
+      from: env.email.smtp.from,
+      to: params.to,
+      subject: params.subject,
+      text: params.bodyText,
+      html: `<div style="font-family: 'Segoe UI', Tahoma, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #e0dcd4; border-radius: 8px; color: #191714;">${safeHtml}</div>`,
+    });
+    return { ok: true, status: 'provider_accepted', messageId: res.messageId };
+  } catch (err: any) {
+    log('error', 'Failed to send recruitment email', { to: params.to, error: err.message });
+    return { ok: false, status: 'failed', error: err.message || 'SMTP delivery failed' };
+  }
+}

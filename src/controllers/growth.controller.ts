@@ -162,6 +162,77 @@ export const postLearningCourses: RequestHandler = async (req, res) => {
   res.status(201).json({ ...co.toObject(), assigned });
 };
 
+/** GET /api/v1/learning/courses/:id */
+export const getLearningCourseById: RequestHandler = async (req, res) => {
+  const c = ctx(req);
+  const id = parse(objectId, req.params.id);
+  const co = await Course.findById(id).lean();
+  if (!co || !co.active) throw notFound('Course');
+  const enrollments = isHR(c)
+    ? await Enrollment.find({ courseId: id })
+        .populate('employeeId', 'name code dept')
+        .sort({ createdAt: -1 })
+        .lean()
+    : [];
+  res.json({
+    ...co,
+    enrollments: enrollments.map((e: any) => ({
+      id: String(e._id),
+      status: e.status,
+      completedOn: e.completedOn || null,
+      employee: e.employeeId
+        ? { id: String(e.employeeId._id), name: e.employeeId.name, code: e.employeeId.code, dept: e.employeeId.dept }
+        : null,
+    })),
+  });
+};
+
+/** PATCH /api/v1/learning/courses/:id */
+export const patchLearningCoursesById: RequestHandler = async (req, res) => {
+  const c = ctx(req);
+  const id = parse(objectId, req.params.id);
+  const b = parse(
+    z.object({
+      title: reqStr(200).optional(),
+      category: reqStr(60).optional(),
+      mode: z.enum(['E-learning', 'Instructor-led', 'Workshop', 'Blended']).optional(),
+      hours: z.coerce.number().min(0.5).max(500).optional(),
+      mandatory: z.boolean().optional(),
+    }),
+    req.body,
+  );
+  const co = await Course.findById(id);
+  if (!co || !co.active) throw notFound('Course');
+  Object.assign(co, Object.fromEntries(Object.entries(b).filter(([, v]) => v !== undefined)));
+  await co.save();
+  if (b.mandatory) {
+    const emps = await Employee.find({ status: { $ne: 'Exited' } }, { _id: 1 }).lean();
+    if (emps.length) {
+      await Enrollment.bulkWrite(
+        emps.map((e) => ({
+          updateOne: {
+            filter: { employeeId: e._id, courseId: co._id },
+            update: { $setOnInsert: { employeeId: e._id, courseId: co._id, status: 'Enrolled', assignedBy: c.userId } },
+            upsert: true,
+          },
+        })),
+      );
+    }
+  }
+  await audit(req, 'Course updated', 'Course', id, b);
+  res.json(co.toObject());
+};
+
+/** DELETE /api/v1/learning/courses/:id */
+export const deleteLearningCoursesById: RequestHandler = async (req, res) => {
+  const id = parse(objectId, req.params.id);
+  const co = await Course.findByIdAndDelete(id);
+  if (!co) throw notFound('Course');
+  await Enrollment.deleteMany({ courseId: id });
+  await audit(req, 'Course deleted', 'Course', id, { title: co.title });
+  res.json({ ok: true });
+};
+
 /** POST /api/v1/learning/courses/:id/assign */
 export const postLearningCoursesByIdAssign: RequestHandler = async (req, res) => {
   const c = ctx(req);

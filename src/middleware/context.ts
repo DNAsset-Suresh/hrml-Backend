@@ -1,6 +1,6 @@
 import type { Request } from 'express';
 import type { Types } from 'mongoose';
-import type { Role } from '../models/common.js';
+import type { ModulePermissions, Role } from '../models/common.js';
 
 export type AuthContext = {
   userId: Types.ObjectId;
@@ -10,6 +10,8 @@ export type AuthContext = {
   displayName: string;
   employeeId: Types.ObjectId | null;
   permissions: string[];
+  modulePermissions?: ModulePermissions;
+  isSuperAdmin: boolean;
   csrfToken: string;
 };
 

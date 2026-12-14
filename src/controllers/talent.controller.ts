@@ -1,6 +1,6 @@
 import type { RequestHandler } from 'express';
 import { ctx } from '../middleware/context.js';
-import { Candidate, Employee, Offer, Onboarding, Requisition, WorkforcePlan } from '../models/index.js';
+import { Candidate, Employee, Offer, Onboarding, Requisition, ResumeExtractionDraft, WorkforcePlan } from '../models/index.js';
 import { isHR, isSelf, scopeFilter } from '../services/access.js';
 import { audit } from '../services/audit.js';
 import { notifyOnboardingTaskAssigned } from '../services/notifications.js';
@@ -13,6 +13,7 @@ import { polishOfferWithGemini } from '../services/gemini.js';
 import { sendOfferLetter } from '../services/email.js';
 import { createOfferLetterPdf } from '../services/importExport.js';
 import { nextCode } from '../services/sequence.js';
+import { computeCoolingFieldsOnReject, findActiveCoolingCandidate, formatCoolingDate } from '../services/recruitmentCooling.js';
 import { getSettings } from '../services/settings.js';
 import { withTxn } from '../services/txn.js';
 import { todayIST } from '../utils/dates.js';
@@ -92,12 +93,27 @@ export const getCandidates: RequestHandler = async (req, res) => {
 /** POST /api/v1/talent/candidates */
 export const postCandidates: RequestHandler = async (req, res) => {
   const c = ctx(req);
-  const b = parse(z.object({ requisitionId: objectId, name: reqStr(120), email, phone: mobilePhone, source: str(60).optional(), expectedCtc: rupeesToPaise.default(0), notes: str(2000).optional(), resumeFileId: objectId.optional() }), req.body);
+  const b = parse(z.object({ requisitionId: objectId, name: reqStr(120), email, phone: mobilePhone, source: str(60).optional(), expectedCtc: rupeesToPaise.default(0), notes: str(2000).optional(), resumeFileId: objectId.optional(), resumeDraftId: objectId.optional(), overrideCooling: z.boolean().optional() }), req.body);
   const r = await Requisition.findById(b.requisitionId).lean();
   if (!r || r.status !== 'Open') throw badRequest('Candidates can only be added to open requisitions.');
+  const cooling = await findActiveCoolingCandidate({ email: b.email, phone: b.phone });
+  if (cooling && !b.overrideCooling) {
+    throw unprocessable(`Candidate is in a 3-month cooling period until ${formatCoolingDate(new Date(cooling.coolingPeriodUntil!))} after a post-interview rejection.`);
+  }
   const resumeFileId = await assertAttachable(b.resumeFileId, c.userId, 'resume');
-  const cand = await Candidate.create({ ...b, expectedCtcPaise: b.expectedCtc, resumeFileId });
-  await audit(req, 'Candidate added', 'Candidate', cand._id, { requisition: r.code });
+  let resumeDraftId: string | undefined;
+  let resumeHash: string | undefined;
+  if (b.resumeDraftId) {
+    const draft = await ResumeExtractionDraft.findById(b.resumeDraftId).select('_id fileHash').lean();
+    if (!draft) throw notFound('Resume draft');
+    resumeDraftId = String(draft._id);
+    resumeHash = draft.fileHash || undefined;
+  }
+  const cand = await Candidate.create({ ...b, expectedCtcPaise: b.expectedCtc, resumeFileId, resumeDraftId, resumeHash });
+  if (resumeDraftId) {
+    await ResumeExtractionDraft.findByIdAndUpdate(resumeDraftId, { $set: { status: 'saved', savedCandidateId: cand._id } });
+  }
+  await audit(req, 'Candidate added', 'Candidate', cand._id, { requisition: r.code, ...(cooling ? { coolingOverride: true } : {}) });
   res.status(201).json(cand.toObject());
 };
 
@@ -106,13 +122,38 @@ const ALLOWED_MOVES: Record<string, string[]> = { Applied: ['Screening', 'Reject
 /** POST /api/v1/talent/candidates/:id/stage */
 export const postCandidatesByIdStage: RequestHandler = async (req, res) => {
   const id = parse(objectId, req.params.id);
-  const b = parse(z.object({ stage: z.enum(['Applied', 'Screening', 'Interview', 'Offer', 'Rejected']) }), req.body);
+  const b = parse(z.object({ stage: z.enum(['Applied', 'Screening', 'Interview', 'Offer', 'Rejected']), overrideCooling: z.boolean().optional() }), req.body);
   const cand = await Candidate.findById(id).lean();
   if (!cand) throw notFound('Candidate');
   if (!ALLOWED_MOVES[cand.stage]?.includes(b.stage)) throw unprocessable(`Cannot move a candidate from ${cand.stage} to ${b.stage}. Hiring uses the Hire action.`);
-  const u = await Candidate.findOneAndUpdate({ _id: id, stage: cand.stage }, { stage: b.stage }, { returnDocument: 'after' });
+
+  let setFields: Record<string, any> = { stage: b.stage };
+  let unsetFields: Record<string, any> | undefined;
+
+  if (b.stage === 'Rejected') {
+    const coolingFields = await computeCoolingFieldsOnReject(id, cand.stage);
+    setFields = { ...setFields, ...coolingFields };
+  } else if (cand.stage === 'Rejected' && b.stage === 'Applied') {
+    if (cand.coolingPeriodUntil && new Date(cand.coolingPeriodUntil) > new Date() && !b.overrideCooling) {
+      throw unprocessable(`Candidate is in a 3-month cooling period until ${formatCoolingDate(new Date(cand.coolingPeriodUntil))} after a post-interview rejection.`);
+    }
+    if (cand.coolingPeriodUntil) {
+      unsetFields = { coolingPeriodUntil: 1, coolingReason: 1 };
+    }
+  }
+
+  const u = await Candidate.findOneAndUpdate(
+    { _id: id, stage: cand.stage },
+    { $set: setFields, ...(unsetFields ? { $unset: unsetFields } : {}) },
+    { returnDocument: 'after' },
+  );
   if (!u) throw conflict('Candidate changed. Refresh and try again.');
-  await audit(req, 'Candidate stage changed', 'Candidate', id, { from: cand.stage, to: b.stage });
+  await audit(req, 'Candidate stage changed', 'Candidate', id, {
+    from: cand.stage,
+    to: b.stage,
+    ...(setFields.coolingPeriodUntil ? { coolingPeriodUntil: setFields.coolingPeriodUntil } : {}),
+    ...(b.overrideCooling ? { coolingOverride: true } : {}),
+  });
   res.json(u.toObject());
 };
 
@@ -230,19 +271,34 @@ export const postOffersByIdPolish: RequestHandler = async (req, res) => {
 /** POST /api/v1/talent/offers/:id/send-email */
 export const postOffersByIdSendEmail: RequestHandler = async (req, res) => {
   const id = parse(objectId, req.params.id);
-  const o = await Offer.findById(id).populate('candidateId', 'name email');
+  const b = parse(
+    z.object({
+      email: email.optional(),
+      updateCandidateEmail: z.boolean().optional(),
+    }),
+    req.body || {},
+  );
+  const o = await Offer.findById(id).populate('candidateId', 'name email requisitionId');
   if (!o) throw notFound('Offer');
   if (o.status !== 'Draft' && o.status !== 'Sent') {
     throw unprocessable('Only Draft or Sent offers can be emailed.');
   }
   const cand = o.candidateId as any;
-  if (!cand?.email) throw badRequest('Candidate has no email address on file.');
+  const targetEmail = (b.email || cand?.email || '').trim().toLowerCase();
+  if (!targetEmail) throw badRequest('Candidate has no email address on file.');
+
+  if (b.updateCandidateEmail && b.email && cand?._id && targetEmail !== cand.email) {
+    const dup = await Candidate.exists({ requisitionId: cand.requisitionId, email: targetEmail, _id: { $ne: cand._id } });
+    if (dup) throw conflict('Another candidate in this requisition already uses that email address.');
+    await Candidate.updateOne({ _id: cand._id }, { $set: { email: targetEmail } });
+  }
+
   const latest = o.versions[o.versions.length - 1];
   if (!latest?.body) throw badRequest('Offer letter has no content.');
 
   const pdfBuffer = await createOfferLetterPdf(latest.body, cand.name, o.designation);
   const mailResult = await sendOfferLetter({
-    to: cand.email,
+    to: targetEmail,
     candidateName: cand.name,
     designation: o.designation,
     letterText: latest.body,
@@ -258,8 +314,8 @@ export const postOffersByIdSendEmail: RequestHandler = async (req, res) => {
     o.sentAt = new Date();
     await o.save();
   }
-  await audit(req, 'Offer emailed to candidate', 'Offer', id, { to: cand.email, messageId: mailResult.messageId });
-  res.json({ ok: true, status: o.status, message: `Offer letter with PDF attachment sent to ${cand.email}.` });
+  await audit(req, 'Offer emailed to candidate', 'Offer', id, { to: targetEmail, messageId: mailResult.messageId });
+  res.json({ ok: true, status: o.status, message: `Offer letter with PDF attachment sent to ${targetEmail}.` });
 };
 
 /** GET /api/v1/talent/offers/:id/pdf */
