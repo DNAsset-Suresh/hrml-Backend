@@ -45,6 +45,13 @@ export function errorHandler(err: unknown, req: Request, res: Response, _next: N
     status = 409;
     const key = Object.keys((err as any).keyPattern || {}).join(', ');
     body = { code: 'DUPLICATE', message: `A record with the same ${key || 'value'} already exists.` };
+  } else if ((err as any)?.name === 'MulterError') {
+    const code = (err as any)?.code;
+    status = code === 'LIMIT_FILE_SIZE' ? 413 : 400;
+    body = {
+      code: code === 'LIMIT_FILE_SIZE' ? 'TOO_LARGE' : 'BAD_REQUEST',
+      message: code === 'LIMIT_FILE_SIZE' ? 'Uploaded file exceeds the 5 MB size limit.' : (err as any)?.message || 'Invalid file upload.',
+    };
   } else if ((err as any)?.type === 'entity.too.large') {
     status = 413;
     body = { code: 'TOO_LARGE', message: 'Request is too large.' };

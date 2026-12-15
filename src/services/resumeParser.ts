@@ -1,6 +1,4 @@
 import crypto from 'node:crypto';
-import mammoth from 'mammoth';
-import { PDFParse } from 'pdf-parse';
 
 export const MAX_RESUME_BYTES = 5 * 1024 * 1024; // 5 MB
 export const ALLOWED_RESUME_MIMES = [
@@ -81,6 +79,10 @@ export function validateResumeBuffer(file: { originalname: string; mimetype: str
 /** Extracts raw text from a validated PDF or DOCX buffer. */
 export async function extractResumeText(buffer: Buffer, ext: 'pdf' | 'docx'): Promise<string> {
   if (ext === 'pdf') {
+    if (typeof (globalThis as any).DOMMatrix === 'undefined') (globalThis as any).DOMMatrix = class DOMMatrix {};
+    if (typeof (globalThis as any).ImageData === 'undefined') (globalThis as any).ImageData = class ImageData {};
+    if (typeof (globalThis as any).Path2D === 'undefined') (globalThis as any).Path2D = class Path2D {};
+    const { PDFParse } = await import('pdf-parse');
     const parser = new PDFParse({ data: buffer });
     try {
       const result = await parser.getText();
@@ -108,6 +110,8 @@ export async function extractResumeText(buffer: Buffer, ext: 'pdf' | 'docx'): Pr
   }
 
   try {
+    const mammothMod: any = await import('mammoth');
+    const mammoth = mammothMod.default || mammothMod;
     const result = await mammoth.extractRawText({ buffer });
     const text = (result?.value || '').trim();
     if (!text) {
