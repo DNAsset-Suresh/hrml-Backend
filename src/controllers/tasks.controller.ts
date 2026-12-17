@@ -14,12 +14,14 @@ export const getTasks: RequestHandler = async (req, res) => {
   const q = parse(
     z.object({
       status: z.enum(['All', 'Open', 'In Progress', 'Completed']).optional(),
+      priority: z.enum(['All', 'Low', 'Medium', 'High']).optional(),
       mine: z.enum(['1', '0']).optional(),
     }),
     req.query,
   );
   const filter: any = q.mine === '1' && c.employeeId ? { assignedTo: c.employeeId } : await scopeFilter(c, 'assignedTo');
   if (q.status && q.status !== 'All') filter.status = q.status;
+  if (q.priority && q.priority !== 'All') filter.priority = q.priority;
 
   const items = await Task.find(filter)
     .sort({ status: 1, dueDate: 1, createdAt: -1 })
@@ -136,4 +138,75 @@ export const patchTaskStatus: RequestHandler = async (req, res) => {
   await audit(req, `Task marked ${b.status}`, 'Task', task._id, { status: b.status });
   const populated = await Task.findById(task._id).populate('assignedTo', 'code name dept designation').lean();
   res.json({ ...populated, id: String(task._id) });
+};
+
+/** PATCH /api/v1/tasks/:id */
+export const patchTask: RequestHandler = async (req, res) => {
+  const c = ctx(req);
+  const id = parse(objectId, req.params.id);
+  const b = parse(
+    z.object({
+      title: reqStr(200).optional(),
+      description: str(2000).optional(),
+      assignedTo: objectId.optional(),
+      dueDate: dateStr.optional(),
+      priority: z.enum(['Low', 'Medium', 'High']).optional(),
+    }),
+    req.body,
+  );
+
+  const task = await Task.findById(id);
+  if (!task) throw notFound('Task');
+
+  const currentTarget = await Employee.findById(task.assignedTo, { managerId: 1 }).lean();
+  if (!isHR(c)) {
+    if (c.role !== 'manager' || !c.employeeId || !currentTarget || String(currentTarget.managerId) !== String(c.employeeId)) {
+      throw forbidden('Managers can only edit tasks for their direct reports.');
+    }
+  }
+
+  if (b.assignedTo && String(b.assignedTo) !== String(task.assignedTo)) {
+    const nextTarget = await Employee.findById(b.assignedTo).lean();
+    if (!nextTarget || nextTarget.status === 'Exited') {
+      throw badRequest('Selected employee does not exist or is exited.');
+    }
+    if (!isHR(c) && String(nextTarget.managerId) !== String(c.employeeId)) {
+      throw forbidden('Managers can only assign tasks to their direct reports.');
+    }
+    task.assignedTo = nextTarget._id;
+  }
+
+  if (b.title !== undefined) task.title = b.title;
+  if (b.description !== undefined) task.description = b.description;
+  if (b.dueDate !== undefined) task.dueDate = b.dueDate;
+  if (b.priority !== undefined) task.priority = b.priority;
+  await task.save();
+
+  await audit(req, 'Task updated', 'Task', task._id, {
+    assignedTo: String(task.assignedTo),
+    dueDate: task.dueDate,
+    priority: task.priority,
+  });
+
+  const populated = await Task.findById(task._id).populate('assignedTo', 'code name dept designation').lean();
+  res.json({ ...populated, id: String(task._id) });
+};
+
+/** DELETE /api/v1/tasks/:id */
+export const deleteTask: RequestHandler = async (req, res) => {
+  const c = ctx(req);
+  const id = parse(objectId, req.params.id);
+  const task = await Task.findById(id);
+  if (!task) throw notFound('Task');
+
+  const target = await Employee.findById(task.assignedTo, { managerId: 1 }).lean();
+  if (!isHR(c)) {
+    if (c.role !== 'manager' || !c.employeeId || !target || String(target.managerId) !== String(c.employeeId)) {
+      throw forbidden('Managers can only delete tasks for their direct reports.');
+    }
+  }
+
+  await task.deleteOne();
+  await audit(req, 'Task deleted', 'Task', id, { title: task.title });
+  res.json({ ok: true });
 };

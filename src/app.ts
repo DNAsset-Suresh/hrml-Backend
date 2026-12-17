@@ -18,6 +18,7 @@ import { accessLog, errorHandler, notFoundApi, requestId } from './middleware/co
 import { csrf, loadSession } from './middleware/auth.js';
 import { apiRouter } from './routes/index.js';
 import { healthRouter } from './routes/health.routes.js';
+import { getLocalDownload, putLocalUpload } from './controllers/files.controller.js';
 
 /**
  * Express application. Business logic lives in services/; this file only wires
@@ -60,6 +61,8 @@ export function createApp() {
       next(e);
     }
   });
+  app.put('/api/v1/files/local-upload', express.raw({ type: '*/*', limit: '6mb' }), putLocalUpload);
+  app.get('/api/v1/files/local-download', getLocalDownload);
   app.use('/api/v1', loadSession, csrf, apiRouter);
   app.use(notFoundApi);
   app.use(errorHandler);

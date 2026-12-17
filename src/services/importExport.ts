@@ -543,13 +543,66 @@ export async function createPdfReport(
   // Page geometry (A4 Landscape for data tables)
   const pageWidth = 841.89;
   const pageHeight = 595.28;
-  const margin = 36;
+  const margin = 28;
   const usableWidth = pageWidth - margin * 2;
-  const colWidth = usableWidth / headers.length;
-  const rowHeight = 20;
+  const cellPad = 4;
+  const headerSize = headers.length >= 10 ? 7.5 : 8.5;
+  const bodySize = headers.length >= 10 ? 7.5 : 8;
+  const rowHeight = 19;
   const headerHeight = 24;
   const maxY = pageHeight - margin - 60; // Title banner space
   const minY = margin + 30; // Footer space
+
+  const sanitizePdfText = (val: unknown) =>
+    String(val ?? '')
+      .replace(/₹/g, 'Rs. ')
+      .replace(/[→←↔]/g, '->')
+      .replace(/[✓✔]/g, 'Yes')
+      .replace(/[✕✖✗]/g, 'No')
+      .replace(/[\r\n]+/g, ' ')
+      // Strip any remaining characters outside WinAnsi/Latin-1 + standard punctuation range
+      .replace(/[^\x20-\x7E\xA0-\xFF\u2013\u2014\u2018\u2019\u201C\u201D\u2022\u2026]/g, '')
+      .trim();
+
+  // Compute proportional column widths from actual header + content text widths
+  const rawWidths = headers.map((h, colIdx) => {
+    let maxW = fontBold.widthOfTextAtSize(sanitizePdfText(h), headerSize) + cellPad * 2;
+    const sampleRows = rows.slice(0, 200);
+    for (const r of sampleRows) {
+      const txt = sanitizePdfText(r?.[colIdx]);
+      if (!txt) continue;
+      const w = font.widthOfTextAtSize(txt, bodySize) + cellPad * 2;
+      if (w > maxW) maxW = w;
+    }
+    if (meta.totals?.[h] !== undefined) {
+      const tw = fontBold.widthOfTextAtSize(sanitizePdfText(meta.totals[h]), bodySize) + cellPad * 2;
+      if (tw > maxW) maxW = tw;
+    }
+    return Math.max(36, Math.min(180, maxW));
+  });
+  const totalRaw = rawWidths.reduce((a, b) => a + b, 0) || usableWidth;
+  const colWidths = rawWidths.map((w) => (w / totalRaw) * usableWidth);
+  const colX: number[] = [];
+  let accX = margin;
+  for (const w of colWidths) {
+    colX.push(accX);
+    accX += w;
+  }
+
+  const fitText = (text: string, f: typeof font, size: number, maxW: number): string => {
+    if (!text) return '';
+    if (f.widthOfTextAtSize(text, size) <= maxW) return text;
+    const ell = '…';
+    let lo = 0;
+    let hi = text.length;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      const candidate = text.slice(0, mid) + ell;
+      if (f.widthOfTextAtSize(candidate, size) <= maxW) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo > 0 ? text.slice(0, lo) + ell : '';
+  };
 
   let page = pdfDoc.addPage([pageWidth, pageHeight]);
   let currentY = maxY;
@@ -572,11 +625,11 @@ export async function createPdfReport(
       color: rgb(0.06, 0.09, 0.16),
     });
     headers.forEach((h, i) => {
-      const text = String(h).slice(0, 22);
+      const text = fitText(sanitizePdfText(h), fontBold, headerSize, colWidths[i] - cellPad * 2);
       p.drawText(text, {
-        x: margin + i * colWidth + 4,
+        x: colX[i] + cellPad,
         y: y - 10,
-        size: 9,
+        size: headerSize,
         font: fontBold,
         color: rgb(0.97, 0.98, 0.99),
       });
@@ -608,11 +661,12 @@ export async function createPdfReport(
     }
 
     row.forEach((cellVal, colIdx) => {
-      const cellText = String(cellVal ?? '').replace(/₹/g, 'Rs. ').slice(0, 26);
+      if (colIdx >= colWidths.length) return;
+      const cellText = fitText(sanitizePdfText(cellVal), font, bodySize, colWidths[colIdx] - cellPad * 2);
       page.drawText(cellText, {
-        x: margin + colIdx * colWidth + 4,
+        x: colX[colIdx] + cellPad,
         y: currentY - 10,
-        size: 8,
+        size: bodySize,
         font,
         color: rgb(0.12, 0.16, 0.22),
       });
@@ -638,10 +692,11 @@ export async function createPdfReport(
     headers.forEach((h, i) => {
       const tVal = meta.totals![h];
       if (tVal !== undefined) {
-        page.drawText(String(tVal).replace(/₹/g, 'Rs. '), {
-          x: margin + i * colWidth + 4,
+        const text = fitText(sanitizePdfText(tVal), fontBold, bodySize, colWidths[i] - cellPad * 2);
+        page.drawText(text, {
+          x: colX[i] + cellPad,
           y: currentY - 10,
-          size: 8,
+          size: bodySize,
           font: fontBold,
           color: rgb(0.06, 0.09, 0.16),
         });

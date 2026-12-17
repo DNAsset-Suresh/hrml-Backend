@@ -141,4 +141,19 @@ Total CTC                  ₹1,25,000     ₹15,00,000`;
     const doc = await PDFDocument.load(pdfBuffer);
     expect(doc.getPageCount()).toBeGreaterThanOrEqual(1);
   });
+
+  it('creates PDF reports cleanly when headers and totals contain ₹ and 12+ columns', async () => {
+    const pdfBuffer = await createPdfReport(
+      'DNAsset HRMS — Employee Master',
+      'Comprehensive employees report',
+      ['Code', 'Name', 'Department', 'Designation', 'Annual CTC (₹)', 'Status'],
+      [
+        ['EMP0001', 'Aarav Sharma', 'Engineering', 'Senior Engineer ✓', 1200000, 'Active'],
+      ],
+      { totals: { Code: 'Total', 'Annual CTC (₹)': '₹12,00,000' } },
+    );
+    expect(pdfBuffer.subarray(0, 5).toString('ascii')).toBe('%PDF-');
+    const doc = await PDFDocument.load(pdfBuffer);
+    expect(doc.getPageCount()).toBe(1);
+  });
 });

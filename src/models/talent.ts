@@ -42,13 +42,39 @@ const candSchema = new Schema(
     linkedin: { type: String, default: '' },
     portfolio: { type: String, default: '' },
     rejectedAt: Date,
+    rejectionReason: { type: String, default: '' },
+    coolingStartedAt: Date,
     coolingPeriodUntil: Date,
+    coolingDurationDays: { type: Number, default: 0, min: 0 },
+    coolingScope: { type: String, enum: ['all_jobs', 'same_position'], default: 'all_jobs' },
     coolingReason: { type: String, default: '' },
+    coolingRemovedAt: Date,
+    coolingRemovedBy: { type: ObjectId, ref: 'User' },
+    coolingRemovalReason: { type: String, default: '' },
+    coolingHistory: [
+      {
+        rejectedAt: Date,
+        coolingStartedAt: Date,
+        coolingUntil: Date,
+        durationDays: { type: Number, default: 0 },
+        scope: { type: String, default: 'all_jobs' },
+        requisitionId: { type: ObjectId, ref: 'Requisition' },
+        requisitionCode: { type: String, default: '' },
+        requisitionTitle: { type: String, default: '' },
+        reason: { type: String, default: '' },
+        status: { type: String, enum: ['active', 'expired', 'removed'], default: 'active' },
+        removedAt: Date,
+        removedByName: { type: String, default: '' },
+        removalReason: { type: String, default: '' },
+      },
+    ],
     hiredEmployeeId: { type: ObjectId, ref: 'Employee' },
   },
   opts,
 );
 candSchema.index({ requisitionId: 1, email: 1 }, { unique: true });
+candSchema.index({ coolingPeriodUntil: 1 });
+candSchema.index({ resumeHash: 1 });
 candSchema.index({ hiredEmployeeId: 1 }, { unique: true, partialFilterExpression: { hiredEmployeeId: { $type: 'objectId' } } });
 export const Candidate = model('Candidate', candSchema);
 

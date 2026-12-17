@@ -16,4 +16,6 @@ adminRouter.post('/import/preview', requireRole('hr'), requirePermission('employ
 adminRouter.post('/import/confirm', requireRole('hr'), requirePermission('employees', 'create'), controller.postImportConfirm);
 adminRouter.get('/policies', controller.getPolicies);
 adminRouter.post('/policies', requireRole('hr'), requirePermission('documents', 'create'), controller.postPolicy);
+adminRouter.patch('/policies/:id', requireRole('hr'), requirePermission('documents', 'edit'), controller.patchPolicy);
+adminRouter.delete('/policies/:id', requireRole('hr'), requirePermission('documents', 'delete'), controller.deletePolicy);
 adminRouter.post('/policies/:id/acknowledge', controller.postPolicyAcknowledge);

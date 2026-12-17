@@ -72,6 +72,7 @@ export const createSchema = z.object({
 
 export const updateSchema = z.object({
   ...baseFields,
+  doj: dateStr.optional(),
   code: z.string().trim().min(2).max(30).regex(/^[A-Za-z0-9_-]+$/, 'Employee ID may only contain letters, numbers, hyphens and underscores.').optional(),
   status: z.enum(EMP_STATUS).optional(),
   lwd: z.union([z.literal(''), dateStr]).optional(),

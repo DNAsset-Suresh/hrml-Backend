@@ -20,8 +20,33 @@ export const StatutoryRuleSet = model('StatutoryRuleSet', ruleSchema);
 const runSchema = new Schema(
   {
     period: { type: String, required: true, match: /^\d{4}-(0[1-9]|1[0-2])$/ },
-    kind: { type: String, enum: ['Regular', 'Adjustment'], default: 'Regular' },
-    status: { type: String, enum: ['Draft', 'Locked'], default: 'Draft' },
+    kind: { type: String, enum: ['Regular', 'Adjustment', 'Off-cycle', 'Supplemental'], default: 'Regular' },
+    status: {
+      type: String,
+      enum: ['Draft', 'Pending Approval', 'Approved', 'Processing', 'Paid', 'Rejected', 'Failed', 'Locked'],
+      default: 'Draft',
+    },
+    runCode: String,
+    title: String,
+    paymentType: String,
+    paymentDate: dateOnly,
+    amountMode: String,
+    reason: String,
+    hrNotes: String,
+    attachmentFileId: { type: ObjectId, ref: 'StoredFile' },
+    paymentRef: String,
+    paidAt: Date,
+    failureReason: String,
+    rejectionReason: String,
+    approvalHistory: [
+      {
+        action: String,
+        by: { type: ObjectId, ref: 'User' },
+        byName: String,
+        at: Date,
+        note: String,
+      },
+    ],
     ruleSetId: { type: ObjectId, ref: 'StatutoryRuleSet' },
     ruleSnapshot: Schema.Types.Mixed,
     totals: Schema.Types.Mixed,
@@ -34,13 +59,27 @@ const runSchema = new Schema(
   opts,
 );
 runSchema.index({ period: 1 }, { unique: true, partialFilterExpression: { kind: 'Regular' } });
+runSchema.index({ kind: 1, createdAt: -1 });
 export const PayrollRun = model('PayrollRun', runSchema);
 
 const lineSchema = new Schema(
   {
     runId: { type: ObjectId, ref: 'PayrollRun', required: true },
     period: { type: String, required: true },
-    status: { type: String, enum: ['Draft', 'Locked'], default: 'Draft' },
+    kind: { type: String, enum: ['Regular', 'Off-cycle', 'Supplemental'], default: 'Regular' },
+    runCode: String,
+    title: String,
+    paymentType: String,
+    paymentDate: String,
+    paymentRef: String,
+    paidAt: Date,
+    amountMode: String,
+    outstandingBalancePaise: Number,
+    status: {
+      type: String,
+      enum: ['Draft', 'Pending Approval', 'Approved', 'Processing', 'Paid', 'Rejected', 'Failed', 'Locked'],
+      default: 'Draft',
+    },
     employeeId: { type: ObjectId, ref: 'Employee', required: true },
     // Snapshot of identity and compensation at calculation time (immutable once locked).
     snapshot: Schema.Types.Mixed,

@@ -308,8 +308,12 @@ export const postInterviewDecision: RequestHandler = async (req, res) => {
     req.body,
   );
 
-  const iv = await Interview.findById(id).populate('candidateId').populate('requisitionId', 'title');
+  const iv = await Interview.findById(id).populate('candidateId').populate('requisitionId', 'code title');
   if (!iv) throw notFound('Interview');
+
+  if (b.status === 'Rejected' && !b.remarks?.trim() && !iv.feedback?.comments?.trim()) {
+    throw badRequest('Please enter rejection remarks before marking a candidate Rejected.');
+  }
 
   const cand: any = iv.candidateId;
   const reqDoc: any = iv.requisitionId;
@@ -328,13 +332,20 @@ export const postInterviewDecision: RequestHandler = async (req, res) => {
   if (cand) {
     if (b.status === 'Selected') cand.stage = 'Offer';
     else if (b.status === 'Rejected') {
-      const prevStage = cand.stage;
       cand.stage = 'Rejected';
-      const attended =
-        iv.status === 'Completed' ||
-        (Boolean(iv.feedback?.submittedAt) && iv.feedback?.recommendation !== 'Candidate Did Not Attend');
-      const coolingFields = await computeCoolingFieldsOnReject(String(cand._id), prevStage, attended);
-      Object.assign(cand, coolingFields);
+      const rejReason = (b.remarks || '').trim() || iv.feedback?.comments?.trim() || 'Rejected after interview';
+      const { setFields, unsetFields, historyEntry } = await computeCoolingFieldsOnReject({
+        candidateId: String(cand._id),
+        requisition: reqDoc,
+        reason: rejReason,
+      });
+      Object.assign(cand, setFields);
+      for (const k of Object.keys(unsetFields || {})) {
+        (cand as any)[k] = undefined;
+      }
+      if (historyEntry) {
+        cand.coolingHistory = [...(cand.coolingHistory || []), historyEntry];
+      }
     } else if (b.status === 'Next Round') cand.stage = 'Interview';
     await cand.save();
   }

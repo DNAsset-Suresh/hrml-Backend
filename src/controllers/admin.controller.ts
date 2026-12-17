@@ -49,6 +49,15 @@ export const putSettings: RequestHandler = async (req, res) => {
       expensePolicy: z.object({ maxAgeDays: z.number().int().min(1).max(365), limits: z.record(z.string().max(60), z.number().min(0).max(1e7)) }).optional(),
       appraisalCycle: reqStr(40).optional(),
       appraisalCycles: z.array(reqStr(40)).max(20).optional(),
+      recruitmentCooling: z
+        .object({
+          enabled: z.boolean(),
+          durationDays: z.coerce.number().int().min(1).max(730),
+          scope: z.enum(['all_jobs', 'same_position']),
+          startTrigger: z.enum(['rejection_date', 'last_interview_date']),
+          notificationMessage: reqStr(1000),
+        })
+        .optional(),
     }),
     req.body,
   );
@@ -84,7 +93,7 @@ export const getEnvironment: RequestHandler = (_req, res) => {
     ...describeEnv(env),
     sessionHours: env.sessionTtlHours,
     cookieSecure: env.isProd,
-    uploads: env.storage ? 'Private S3-compatible storage with signed URLs' : 'Disabled (STORAGE_* not set)',
+    uploads: env.storage ? 'Private S3-compatible storage with signed URLs' : 'Local disk storage (signed URLs)',
     ai: aiStatus,
     email: emailStatus,
   });
@@ -92,9 +101,10 @@ export const getEnvironment: RequestHandler = (_req, res) => {
 
 /** GET /api/v1/admin/audit */
 export const getAudit: RequestHandler = async (req, res) => {
-  const q = parse(z.object({ q: str(80).optional(), entity: str(40).optional(), from: dateStr.optional(), to: dateStr.optional(), page: z.coerce.number().int().min(1).default(1) }), req.query);
+  const q = parse(z.object({ q: str(80).optional(), entity: str(40).optional(), from: dateStr.optional(), to: dateStr.optional(), hideAuth: z.enum(['0', '1']).optional(), page: z.coerce.number().int().min(1).default(1) }), req.query);
   const f: any = {};
   if (q.entity) f.entity = q.entity;
+  if (q.hideAuth === '1') f.action = { $nin: ['Signed in', 'Signed out'] };
   if (q.q) {
     const rx = new RegExp(q.q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
     f.$or = [{ action: rx }, { actorLabel: rx }, { entityId: rx }];
@@ -102,7 +112,7 @@ export const getAudit: RequestHandler = async (req, res) => {
   if (q.from || q.to) f.at = { ...(q.from ? { $gte: new Date(q.from + 'T00:00:00+05:30') } : {}), ...(q.to ? { $lte: new Date(q.to + 'T23:59:59+05:30') } : {}) };
   const limit = 50;
   const [items, total] = await Promise.all([AuditEvent.find(f).sort({ at: -1 }).skip((q.page - 1) * limit).limit(limit).lean(), AuditEvent.countDocuments(f)]);
-  res.json({ items, total, page: q.page, limit, retention: 'Audit events are kept indefinitely; the application has no edit or delete endpoint for them. Database administrators with direct Atlas access can still modify the collection.' });
+  res.json({ items, total, page: q.page, limit, retention: '' });
 };
 
 /** Scoped export: employee master with masked identifiers. Cases and notes are never exported.
@@ -457,6 +467,36 @@ export const postPolicy: RequestHandler = async (req, res) => {
   res.status(201).json({ ...p.toObject(), id: String(p._id) });
 };
 
+/** PATCH /api/v1/admin/policies/:id */
+export const patchPolicy: RequestHandler = async (req, res) => {
+  const id = parse(objectId, req.params.id);
+  const b = parse(
+    z.object({
+      title: reqStr(160).optional(),
+      category: z.enum(POLICY_CATEGORIES).optional(),
+      version: reqStr(20).optional(),
+      effectiveFrom: dateStr.optional(),
+      summary: str(500).optional(),
+      content: reqStr(12000).optional(),
+      requiresAcknowledgement: z.boolean().optional(),
+    }),
+    req.body,
+  );
+  const p = await HrPolicy.findByIdAndUpdate(id, { $set: b }, { returnDocument: 'after' }).lean();
+  if (!p) throw notFound('Policy');
+  await audit(req, 'HR policy updated', 'HrPolicy', id, { title: p.title, version: p.version });
+  res.json({ ...p, id: String(p._id) });
+};
+
+/** DELETE /api/v1/admin/policies/:id */
+export const deletePolicy: RequestHandler = async (req, res) => {
+  const id = parse(objectId, req.params.id);
+  const p = await HrPolicy.findByIdAndDelete(id).lean();
+  if (!p) throw notFound('Policy');
+  await audit(req, 'HR policy deleted', 'HrPolicy', id, { title: p.title, version: p.version });
+  res.json({ ok: true });
+};
+
 /** POST /api/v1/admin/policies/:id/acknowledge */
 export const postPolicyAcknowledge: RequestHandler = async (req, res) => {
   const c = ctx(req);
@@ -468,8 +508,17 @@ export const postPolicyAcknowledge: RequestHandler = async (req, res) => {
     (a: any) => String(a.employeeId) === String(c.employeeId) && a.version === p.version,
   );
   if (!already) {
-    p.acknowledgements.push({ employeeId: c.employeeId, acknowledgedAt: new Date(), version: p.version } as any);
-    await p.save();
+    await HrPolicy.updateOne(
+      {
+        _id: p._id,
+        acknowledgements: { $not: { $elemMatch: { employeeId: c.employeeId, version: p.version } } },
+      },
+      {
+        $push: {
+          acknowledgements: { employeeId: c.employeeId, acknowledgedAt: new Date(), version: p.version },
+        },
+      },
+    );
     await audit(req, 'HR policy acknowledged', 'HrPolicy', p._id, { version: p.version });
   }
   res.json({ ok: true, id: String(p._id), acknowledgedByMe: true });

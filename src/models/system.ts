@@ -28,6 +28,16 @@ const settingsSchema = new Schema(
     },
     appraisalCycle: { type: String, default: 'FY 2026-27' },
     appraisalCycles: { type: [String], default: ['FY 2026-27'] },
+    recruitmentCooling: {
+      enabled: { type: Boolean, default: true },
+      durationDays: { type: Number, default: 90, min: 1, max: 730 },
+      scope: { type: String, enum: ['all_jobs', 'same_position'], default: 'all_jobs' },
+      startTrigger: { type: String, enum: ['rejection_date', 'last_interview_date'], default: 'rejection_date' },
+      notificationMessage: {
+        type: String,
+        default: 'Thank you for your interest in {company}. A candidate cooling-off period applies until {eligibleDate}. You are welcome to apply again after that date.',
+      },
+    },
   },
   { timestamps: true, versionKey: 'version' },
 );
@@ -83,7 +93,7 @@ const policySchema = new Schema(
       },
     ],
   },
-  opts,
+  { timestamps: true, versionKey: false },
 );
 policySchema.index({ active: 1, effectiveFrom: -1 });
 export const HrPolicy = model('HrPolicy', policySchema);

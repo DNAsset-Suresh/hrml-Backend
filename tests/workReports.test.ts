@@ -18,7 +18,7 @@ beforeAll(async () => {
 });
 afterAll(disconnect);
 
-describe('Work Progress & Issue Reporting workflow with HR notifications', () => {
+describe('Work Progress Reporting workflow with HR notifications', () => {
   let assignedTaskId = '';
   let progressReportId = '';
   let issueReportId = '';

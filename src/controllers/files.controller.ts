@@ -5,7 +5,7 @@ import { StoredFile } from '../models/index.js';
 import { isHR } from '../services/access.js';
 import { audit } from '../services/audit.js';
 import { canDownload, FILE_TYPES, MAX_FILE_BYTES } from '../services/files.js';
-import { headObject, signedDownload, signedUpload, storageEnabled } from '../services/storage.js';
+import { headObject, readLocalDownload, signedDownload, signedUpload, storageEnabled, writeLocalUpload } from '../services/storage.js';
 import { badRequest, forbidden, notFound } from '../utils/errors.js';
 import { objectId, parse, reqStr, z } from '../validators/common.js';
 
@@ -51,4 +51,28 @@ export const getByIdDownload: RequestHandler = async (req, res) => {
   const url = await signedDownload(f.key, f.filename);
   if (f.purpose !== 'logo') await audit(req, 'File downloaded', 'StoredFile', f._id, { purpose: f.purpose });
   res.json({ url, expiresInSeconds: 120 });
+};
+
+/** PUT /api/v1/files/local-upload (signed local storage fallback) */
+export const putLocalUpload: RequestHandler = async (req, res) => {
+  const key = String(req.query.key || '');
+  const contentType = String(req.query.ct || '');
+  const size = Number(req.query.size || 0);
+  const exp = Number(req.query.exp || 0);
+  const sig = String(req.query.sig || '');
+  const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+  await writeLocalUpload({ key, contentType, size, exp, sig, body });
+  res.status(200).json({ ok: true });
+};
+
+/** GET /api/v1/files/local-download (signed local storage fallback) */
+export const getLocalDownload: RequestHandler = async (req, res) => {
+  const key = String(req.query.key || '');
+  const filename = String(req.query.fn || 'download');
+  const exp = Number(req.query.exp || 0);
+  const sig = String(req.query.sig || '');
+  const { data, filename: safe } = await readLocalDownload({ key, filename, exp, sig });
+  res.setHeader('Content-Disposition', `attachment; filename="${safe}"`);
+  res.setHeader('Content-Type', 'application/octet-stream');
+  res.send(data);
 };

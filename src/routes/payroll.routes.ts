@@ -22,3 +22,15 @@ payrollRouter.post('/rules', requireRole('hr'), requirePermission('payroll', 'ed
 payrollRouter.get('/compliance', requireRole('hr'), requirePermission('payroll', 'view'), controller.getCompliance);
 payrollRouter.post('/compliance/:period/:kind/filed', requireRole('hr'), requirePermission('payroll', 'approve'), controller.postComplianceByPeriodByKindFiled);
 payrollRouter.get('/compliance/:period/export/:kind', requireRole('hr'), requirePermission('payroll', 'view'), controller.getComplianceByPeriodExportByKind);
+
+// Off-cycle, Supplemental & History
+payrollRouter.get('/history', requireRole('hr'), requirePermission('payroll', 'view'), controller.getPayrollHistory);
+payrollRouter.get('/special', requireRole('hr'), requirePermission('payroll', 'view'), controller.getSpecialRuns);
+payrollRouter.get('/special/:id', requireRole('hr'), requirePermission('payroll', 'view'), controller.getSpecialRunById);
+payrollRouter.post('/special/preview-offcycle', requireRole('hr'), requirePermission('payroll', 'view'), controller.postPreviewOffcycle);
+payrollRouter.post('/special/offcycle', requireRole('hr'), requirePermission('payroll', 'create'), controller.postOffcycleRun);
+payrollRouter.post('/special/preview-supplemental', requireRole('hr'), requirePermission('payroll', 'view'), controller.postPreviewSupplemental);
+payrollRouter.post('/special/supplemental', requireRole('hr'), requirePermission('payroll', 'create'), controller.postSupplementalRun);
+payrollRouter.patch('/special/:id', requireRole('hr'), requirePermission('payroll', 'edit'), controller.patchSpecialRun);
+payrollRouter.post('/special/:id/:action', requireRole('hr'), requirePermission('payroll', 'approve'), controller.postSpecialRunAction);
+payrollRouter.delete('/special/:id', requireRole('hr'), requirePermission('payroll', 'delete'), controller.deleteSpecialRun);

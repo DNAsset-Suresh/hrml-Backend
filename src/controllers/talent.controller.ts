@@ -1,6 +1,6 @@
 import type { RequestHandler } from 'express';
 import { ctx } from '../middleware/context.js';
-import { Candidate, Employee, Offer, Onboarding, Requisition, ResumeExtractionDraft, WorkforcePlan } from '../models/index.js';
+import { Candidate, Employee, Offer, Onboarding, Requisition, ResumeExtractionDraft, Settings, WorkforcePlan } from '../models/index.js';
 import { isHR, isSelf, scopeFilter } from '../services/access.js';
 import { audit } from '../services/audit.js';
 import { notifyOnboardingTaskAssigned } from '../services/notifications.js';
@@ -13,7 +13,12 @@ import { polishOfferWithGemini } from '../services/gemini.js';
 import { sendOfferLetter } from '../services/email.js';
 import { createOfferLetterPdf } from '../services/importExport.js';
 import { nextCode } from '../services/sequence.js';
-import { computeCoolingFieldsOnReject, findActiveCoolingCandidate, formatCoolingDate } from '../services/recruitmentCooling.js';
+import {
+  computeCoolingFieldsOnReject,
+  findActiveCoolingCandidate,
+  getCoolingPolicy,
+  normalizeCandidateCooling,
+} from '../services/recruitmentCooling.js';
 import { getSettings } from '../services/settings.js';
 import { withTxn } from '../services/txn.js';
 import { todayIST } from '../utils/dates.js';
@@ -83,11 +88,57 @@ export const patchRequisitionsById: RequestHandler = async (req, res) => {
   res.json(r.toObject());
 };
 
+// ---------------- Cooling Policy Settings ----------------
+/** GET /api/v1/talent/cooling-settings */
+export const getCoolingSettings: RequestHandler = async (_req, res) => {
+  const { policy, company } = await getCoolingPolicy();
+  res.json({ ...policy, company });
+};
+
+/** PUT /api/v1/talent/cooling-settings */
+export const putCoolingSettings: RequestHandler = async (req, res) => {
+  const b = parse(
+    z.object({
+      enabled: z.boolean(),
+      durationDays: z.coerce.number().int().min(1).max(730),
+      scope: z.enum(['all_jobs', 'same_position']),
+      startTrigger: z.enum(['rejection_date', 'last_interview_date']),
+      notificationMessage: reqStr(1000),
+    }),
+    req.body,
+  );
+  await Settings.updateOne(
+    { _id: 'company' },
+    { $set: { recruitmentCooling: b } },
+    { upsert: true },
+  );
+  await audit(req, 'Candidate cooling policy updated', 'Settings', 'company', {
+    enabled: b.enabled,
+    durationDays: b.durationDays,
+    scope: b.scope,
+    startTrigger: b.startTrigger,
+  });
+  const { policy, company } = await getCoolingPolicy();
+  res.json({ ...policy, company });
+};
+
 // ---------------- Candidates ----------------
 /** GET /api/v1/talent/candidates */
 export const getCandidates: RequestHandler = async (req, res) => {
-  const q = parse(z.object({ requisitionId: objectId.optional() }), req.query);
-  res.json({ items: await Candidate.find(q.requisitionId ? { requisitionId: q.requisitionId } : {}).sort({ createdAt: -1 }).limit(1000).populate('requisitionId', 'code title dept').lean() });
+  const q = parse(z.object({ requisitionId: objectId.optional(), coolingStatus: z.enum(['active', 'eligible_again']).optional() }), req.query);
+  const items = await Candidate.find(q.requisitionId ? { requisitionId: q.requisitionId } : {})
+    .sort({ createdAt: -1 })
+    .limit(1000)
+    .populate('requisitionId', 'code title dept')
+    .lean();
+  const normalized = items.map((c: any) => normalizeCandidateCooling(c));
+  const filtered =
+    q.coolingStatus === 'active'
+      ? normalized.filter((c: any) => c.coolingStatus === 'active')
+      : q.coolingStatus === 'eligible_again'
+        ? normalized.filter((c: any) => c.coolingStatus === 'expired' || c.coolingStatus === 'removed')
+        : normalized;
+  res.json({ items: filtered });
 };
 
 /** POST /api/v1/talent/candidates */
@@ -96,10 +147,6 @@ export const postCandidates: RequestHandler = async (req, res) => {
   const b = parse(z.object({ requisitionId: objectId, name: reqStr(120), email, phone: mobilePhone, source: str(60).optional(), expectedCtc: rupeesToPaise.default(0), notes: str(2000).optional(), resumeFileId: objectId.optional(), resumeDraftId: objectId.optional(), overrideCooling: z.boolean().optional() }), req.body);
   const r = await Requisition.findById(b.requisitionId).lean();
   if (!r || r.status !== 'Open') throw badRequest('Candidates can only be added to open requisitions.');
-  const cooling = await findActiveCoolingCandidate({ email: b.email, phone: b.phone });
-  if (cooling && !b.overrideCooling) {
-    throw unprocessable(`Candidate is in a 3-month cooling period until ${formatCoolingDate(new Date(cooling.coolingPeriodUntil!))} after a post-interview rejection.`);
-  }
   const resumeFileId = await assertAttachable(b.resumeFileId, c.userId, 'resume');
   let resumeDraftId: string | undefined;
   let resumeHash: string | undefined;
@@ -109,52 +156,174 @@ export const postCandidates: RequestHandler = async (req, res) => {
     resumeDraftId = String(draft._id);
     resumeHash = draft.fileHash || undefined;
   }
+  const cooling = await findActiveCoolingCandidate({
+    email: b.email,
+    phone: b.phone,
+    resumeHash,
+    requisitionId: b.requisitionId,
+    jobTitle: r.title,
+    candidateName: b.name,
+  });
+  if (cooling && !b.overrideCooling) {
+    throw unprocessable(cooling.hrMessage, {
+      cooling: {
+        ...cooling.previousApplication,
+        candidateMessage: cooling.candidateMessage,
+        hrMessage: cooling.hrMessage,
+      },
+    });
+  }
   const cand = await Candidate.create({ ...b, expectedCtcPaise: b.expectedCtc, resumeFileId, resumeDraftId, resumeHash });
   if (resumeDraftId) {
     await ResumeExtractionDraft.findByIdAndUpdate(resumeDraftId, { $set: { status: 'saved', savedCandidateId: cand._id } });
   }
   await audit(req, 'Candidate added', 'Candidate', cand._id, { requisition: r.code, ...(cooling ? { coolingOverride: true } : {}) });
-  res.status(201).json(cand.toObject());
+  res.status(201).json(normalizeCandidateCooling(cand.toObject()));
 };
 
 const ALLOWED_MOVES: Record<string, string[]> = { Applied: ['Screening', 'Rejected'], Screening: ['Interview', 'Rejected', 'Applied'], Interview: ['Offer', 'Rejected', 'Screening'], Offer: ['Rejected', 'Interview'], Rejected: ['Applied'], Hired: [] };
 
 /** POST /api/v1/talent/candidates/:id/stage */
 export const postCandidatesByIdStage: RequestHandler = async (req, res) => {
+  const c = ctx(req);
   const id = parse(objectId, req.params.id);
-  const b = parse(z.object({ stage: z.enum(['Applied', 'Screening', 'Interview', 'Offer', 'Rejected']), overrideCooling: z.boolean().optional() }), req.body);
-  const cand = await Candidate.findById(id).lean();
+  const b = parse(
+    z.object({
+      stage: z.enum(['Applied', 'Screening', 'Interview', 'Offer', 'Rejected']),
+      reason: str(1500).optional(),
+      overrideCooling: z.boolean().optional(),
+    }),
+    req.body,
+  );
+  const cand = await Candidate.findById(id).populate('requisitionId', 'code title').lean();
   if (!cand) throw notFound('Candidate');
   if (!ALLOWED_MOVES[cand.stage]?.includes(b.stage)) throw unprocessable(`Cannot move a candidate from ${cand.stage} to ${b.stage}. Hiring uses the Hire action.`);
 
   let setFields: Record<string, any> = { stage: b.stage };
   let unsetFields: Record<string, any> | undefined;
+  let pushHistory: any = null;
+  const arrayFilters: any[] = [];
 
   if (b.stage === 'Rejected') {
-    const coolingFields = await computeCoolingFieldsOnReject(id, cand.stage);
-    setFields = { ...setFields, ...coolingFields };
-  } else if (cand.stage === 'Rejected' && b.stage === 'Applied') {
-    if (cand.coolingPeriodUntil && new Date(cand.coolingPeriodUntil) > new Date() && !b.overrideCooling) {
-      throw unprocessable(`Candidate is in a 3-month cooling period until ${formatCoolingDate(new Date(cand.coolingPeriodUntil))} after a post-interview rejection.`);
+    const rejReason = (b.reason || '').trim() || cand.rejectionReason?.trim() || '';
+    if (!rejReason) {
+      throw badRequest('Please enter a rejection reason before rejecting this candidate.');
     }
-    if (cand.coolingPeriodUntil) {
-      unsetFields = { coolingPeriodUntil: 1, coolingReason: 1 };
+    const reqDoc: any = cand.requisitionId;
+    const { setFields: coolSet, unsetFields: coolUnset, historyEntry } = await computeCoolingFieldsOnReject({
+      candidateId: id,
+      requisition: reqDoc,
+      reason: rejReason,
+    });
+    setFields = { ...setFields, ...coolSet };
+    if (Object.keys(coolUnset).length) unsetFields = { ...(unsetFields || {}), ...coolUnset };
+    pushHistory = historyEntry;
+  } else if (cand.stage === 'Rejected' && b.stage === 'Applied') {
+    const reqDoc: any = cand.requisitionId;
+    const cooling = await findActiveCoolingCandidate({
+      email: cand.email,
+      phone: cand.phone,
+      resumeHash: cand.resumeHash,
+      requisitionId: String(reqDoc?._id || cand.requisitionId || ''),
+      jobTitle: reqDoc?.title,
+      candidateName: cand.name,
+    });
+    if (cooling && !b.overrideCooling) {
+      throw unprocessable(cooling.hrMessage, {
+        cooling: {
+          ...cooling.previousApplication,
+          candidateMessage: cooling.candidateMessage,
+          hrMessage: cooling.hrMessage,
+        },
+      });
+    }
+    if (cand.coolingPeriodUntil && new Date(cand.coolingPeriodUntil) > new Date() && b.overrideCooling) {
+      const now = new Date();
+      setFields.coolingRemovedAt = now;
+      setFields.coolingRemovedBy = c.userId;
+      setFields.coolingRemovalReason = b.reason?.trim() || 'HR reconsidered candidate during cooling period';
+      unsetFields = { coolingPeriodUntil: 1 };
     }
   }
 
+  const updateDoc: any = {
+    $set: setFields,
+    ...(unsetFields ? { $unset: unsetFields } : {}),
+    ...(pushHistory ? { $push: { coolingHistory: pushHistory } } : {}),
+  };
+
   const u = await Candidate.findOneAndUpdate(
     { _id: id, stage: cand.stage },
-    { $set: setFields, ...(unsetFields ? { $unset: unsetFields } : {}) },
-    { returnDocument: 'after' },
+    updateDoc,
+    { returnDocument: 'after', ...(arrayFilters.length ? { arrayFilters } : {}) },
   );
   if (!u) throw conflict('Candidate changed. Refresh and try again.');
+
+  if (cand.stage === 'Rejected' && b.stage === 'Applied' && b.overrideCooling) {
+    await Candidate.updateOne(
+      { _id: id },
+      {
+        $set: {
+          'coolingHistory.$[elem].status': 'removed',
+          'coolingHistory.$[elem].removedAt': new Date(),
+          'coolingHistory.$[elem].removedByName': 'HR Admin',
+          'coolingHistory.$[elem].removalReason': b.reason?.trim() || 'HR override on reconsider',
+        },
+      },
+      { arrayFilters: [{ 'elem.status': 'active' }] },
+    );
+  }
+
   await audit(req, 'Candidate stage changed', 'Candidate', id, {
     from: cand.stage,
     to: b.stage,
+    ...(b.reason ? { reason: b.reason } : {}),
     ...(setFields.coolingPeriodUntil ? { coolingPeriodUntil: setFields.coolingPeriodUntil } : {}),
     ...(b.overrideCooling ? { coolingOverride: true } : {}),
   });
-  res.json(u.toObject());
+  const fresh = await Candidate.findById(id).populate('requisitionId', 'code title dept').lean();
+  res.json(normalizeCandidateCooling(fresh!));
+};
+
+/** POST /api/v1/talent/candidates/:id/cooling/remove */
+export const postCandidatesByIdRemoveCooling: RequestHandler = async (req, res) => {
+  const c = ctx(req);
+  const id = parse(objectId, req.params.id);
+  const b = parse(z.object({ reason: reqStr(1000) }), req.body);
+  const cand = await Candidate.findById(id).lean();
+  if (!cand) throw notFound('Candidate');
+  if (!cand.coolingPeriodUntil || new Date(cand.coolingPeriodUntil) <= new Date()) {
+    throw badRequest('This candidate does not have an active cooling-off period.');
+  }
+
+  const now = new Date();
+  const removedByName = c.role === 'hr' ? 'HR Admin' : 'Admin';
+  await Candidate.updateOne(
+    { _id: id },
+    {
+      $set: {
+        coolingRemovedAt: now,
+        coolingRemovedBy: c.userId,
+        coolingRemovalReason: b.reason,
+        'coolingHistory.$[elem].status': 'removed',
+        'coolingHistory.$[elem].removedAt': now,
+        'coolingHistory.$[elem].removedByName': removedByName,
+        'coolingHistory.$[elem].removalReason': b.reason,
+      },
+      $unset: { coolingPeriodUntil: 1 },
+    },
+    { arrayFilters: [{ 'elem.status': 'active' }] },
+  );
+
+  await audit(req, 'Candidate cooling period removed', 'Candidate', id, {
+    candidate: cand.name,
+    email: cand.email,
+    reason: b.reason,
+    previousEligibleDate: cand.coolingPeriodUntil,
+  });
+
+  const updated = await Candidate.findById(id).populate('requisitionId', 'code title dept').lean();
+  res.json(normalizeCandidateCooling(updated!));
 };
 
 /** PATCH /api/v1/talent/candidates/:id */
@@ -233,6 +402,29 @@ export const postOffers: RequestHandler = async (req, res) => {
   const o = await Offer.create({ ...draft, status: 'Draft', versions: [{ n: 1, body, source: 'template', byUserId: c.userId }] });
   await audit(req, 'Offer drafted', 'Offer', o._id, { template: b.template });
   res.status(201).json(o.toObject());
+};
+
+/** PATCH /api/v1/talent/offers/:id/joining-date */
+export const patchOffersByIdJoiningDate: RequestHandler = async (req, res) => {
+  const c = ctx(req);
+  const id = parse(objectId, req.params.id);
+  const b = parse(z.object({ joiningDate: dateStr }), req.body);
+  if (b.joiningDate < todayIST()) throw badRequest('Joining date cannot be in the past.');
+  const o = await Offer.findById(id);
+  if (!o) throw notFound('Offer');
+  if (o.status !== 'Draft' && o.status !== 'Sent') {
+    throw unprocessable('Only Draft or Sent offers can update the joining date.');
+  }
+  const prevDate = o.joiningDate;
+  o.joiningDate = b.joiningDate;
+  if (o.status === 'Draft') {
+    const facts = await factsFor(o);
+    const body = await generateOffer({ ...facts, joiningDate: b.joiningDate });
+    o.versions.push({ n: o.versions.length + 1, body, source: 'template', byUserId: c.userId } as any);
+  }
+  await o.save();
+  await audit(req, 'Offer joining date updated', 'Offer', id, { from: prevDate, to: b.joiningDate });
+  res.json(o.toObject());
 };
 
 /** POST /api/v1/talent/offers/:id/versions */

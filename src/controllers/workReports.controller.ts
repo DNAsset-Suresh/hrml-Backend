@@ -18,7 +18,7 @@ function serializeReport(r: any) {
 }
 
 /**
- * List work progress & issue reports.
+ * List work progress reports.
  * Employees see only their own submissions; HR sees all submissions with filters.
  * GET /api/v1/work-reports
  */

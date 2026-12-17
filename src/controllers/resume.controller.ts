@@ -3,7 +3,7 @@ import multer from 'multer';
 import { ctx } from '../middleware/context.js';
 import { Candidate, Requisition, ResumeExtractionDraft } from '../models/index.js';
 import { audit } from '../services/audit.js';
-import { findActiveCoolingCandidate, formatCoolingDate } from '../services/recruitmentCooling.js';
+import { buildIdentityOrQuery, findActiveCoolingCandidate, normalizeCandidateCooling } from '../services/recruitmentCooling.js';
 import {
   computeFileHash,
   extractResumeText,
@@ -22,23 +22,15 @@ export const resumeUploadMiddleware = multer({
   },
 }).array('resumes', 10);
 
-function normalizePhone(p?: string) {
-  const digits = String(p || '').replace(/\D/g, '');
-  return digits.length >= 10 ? digits.slice(-10) : digits;
-}
-
 async function findDuplicates(opts: { email?: string; phone?: string; fileHash?: string }) {
-  const or: any[] = [];
-  if (opts.email && opts.email.includes('@')) or.push({ email: opts.email.trim().toLowerCase() });
-  if (opts.fileHash) or.push({ resumeHash: opts.fileHash });
-  const norm = normalizePhone(opts.phone);
-  if (norm && norm.length === 10) or.push({ phone: new RegExp(`${norm}$`) });
+  const or = buildIdentityOrQuery({ email: opts.email, phone: opts.phone, resumeHash: opts.fileHash });
   if (!or.length) return [];
-  return Candidate.find({ $or: or })
-    .select('name email phone stage requisitionId currentDesignation currentCompany experienceLabel rejectedAt coolingPeriodUntil coolingReason createdAt')
+  const rows = await Candidate.find({ $or: or })
+    .select('name email phone stage requisitionId currentDesignation currentCompany experienceLabel rejectedAt rejectionReason coolingStartedAt coolingPeriodUntil coolingDurationDays coolingScope coolingReason coolingRemovedAt coolingRemovalReason coolingHistory createdAt')
     .populate('requisitionId', 'code title dept')
     .limit(5)
     .lean();
+  return rows.map((d: any) => normalizeCandidateCooling(d));
 }
 
 /** POST /api/v1/talent/resumes/upload */
@@ -146,7 +138,24 @@ export const getResumeDraftById: RequestHandler = async (req, res) => {
     phone: draft.extracted?.phone,
     fileHash: draft.fileHash,
   });
-  res.json({ ...draft, duplicates });
+  const cooling = await findActiveCoolingCandidate({
+    email: draft.extracted?.email,
+    phone: draft.extracted?.phone,
+    resumeHash: draft.fileHash,
+    requisitionId: draft.requisitionId ? String(draft.requisitionId) : undefined,
+    candidateName: draft.extracted?.name,
+  });
+  res.json({
+    ...draft,
+    duplicates,
+    activeCooling: cooling
+      ? {
+          ...cooling.previousApplication,
+          candidateMessage: cooling.candidateMessage,
+          hrMessage: cooling.hrMessage,
+        }
+      : null,
+  });
 };
 
 /** GET /api/v1/talent/resumes/drafts/:id/file */
@@ -320,9 +329,33 @@ export const postSaveDraftAsCandidate: RequestHandler = async (req, res) => {
     throw badRequest('Candidates can only be added to open requisitions.');
   }
 
-  const cooling = await findActiveCoolingCandidate({ email: b.email, phone: b.phone || draft.extracted?.phone });
+  let skipCoolingForActiveApp = false;
+  if (b.updateCandidateId) {
+    const existingTarget = await Candidate.findById(b.updateCandidateId).select('stage').lean();
+    if (existingTarget && existingTarget.stage !== 'Rejected') {
+      skipCoolingForActiveApp = true;
+    }
+  }
+
+  const cooling = skipCoolingForActiveApp
+    ? null
+    : await findActiveCoolingCandidate({
+        email: b.email,
+        phone: b.phone || draft.extracted?.phone,
+        resumeHash: draft.fileHash,
+        requisitionId: b.requisitionId,
+        jobTitle: reqDoc.title,
+        excludeCandidateId: b.updateCandidateId,
+        candidateName: b.name,
+      });
   if (cooling && !b.overrideCooling) {
-    throw unprocessable(`Candidate is in a 3-month cooling period until ${formatCoolingDate(new Date(cooling.coolingPeriodUntil!))} after a post-interview rejection.`);
+    throw unprocessable(cooling.hrMessage, {
+      cooling: {
+        ...cooling.previousApplication,
+        candidateMessage: cooling.candidateMessage,
+        hrMessage: cooling.hrMessage,
+      },
+    });
   }
 
   const ext = draft.extracted || ({} as any);

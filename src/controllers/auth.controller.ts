@@ -339,13 +339,13 @@ export const postProvisionUser: RequestHandler = async (req, res) => {
     employee: { id: String(emp._id), code: emp.code, name: emp.name, email: emp.email, role: emp.role },
     user: user
       ? {
-          id: String(user._id),
-          email: user.email,
-          role: user.role,
-          displayName: user.displayName,
-          status: user.status,
-          employeeId: String(emp._id),
-        }
+        id: String(user._id),
+        email: user.email,
+        role: user.role,
+        displayName: user.displayName,
+        status: user.status,
+        employeeId: String(emp._id),
+      }
       : null,
     setupUrl,
     expiresInDays,
@@ -359,7 +359,7 @@ export const getRoot: RequestHandler = async (req, res) => {
     z.object({
       q: z.string().optional(),
       role: z.enum(['employee', 'manager', 'hr']).optional(),
-      status: z.enum(['active', 'invited', 'disabled']).optional(),
+      status: z.enum(['Active', 'invited', 'disabled']).optional(),
     }),
     req.query
   );
@@ -395,17 +395,17 @@ export const getRoot: RequestHandler = async (req, res) => {
         employeeId: emp ? String(emp._id) : (u.employeeId ? String(u.employeeId) : null),
         employee: emp
           ? {
-              id: String(emp._id),
-              code: emp.code,
-              dept: emp.dept,
-              designation: emp.designation,
-              phone: emp.phone || '',
-              doj: emp.doj || '',
-              employmentType: emp.employmentType || 'Full-time',
-              workLocationId: emp.workLocationId ? String(emp.workLocationId) : '',
-              managerId: emp.managerId ? String(emp.managerId) : '',
-              status: emp.status,
-            }
+            id: String(emp._id),
+            code: emp.code,
+            dept: emp.dept,
+            designation: emp.designation,
+            phone: emp.phone || '',
+            doj: emp.doj || '',
+            employmentType: emp.employmentType || 'Full-time',
+            workLocationId: emp.workLocationId ? String(emp.workLocationId) : '',
+            managerId: emp.managerId ? String(emp.managerId) : '',
+            status: emp.status,
+          }
           : null,
         lastLoginAt: u.lastLoginAt,
       };

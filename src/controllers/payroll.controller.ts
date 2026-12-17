@@ -4,19 +4,47 @@ import { ComplianceFiling, Employee, PayrollAdjustment, PayrollLine, PayrollRun,
 import { isHR, isSelf } from '../services/access.js';
 import { audit } from '../services/audit.js';
 import { calculateRun, lockRun } from '../services/payroll.js';
+import {
+  createOffcycleRun,
+  createSupplementalRun,
+  discardSpecialRun,
+  OFFCYCLE_TYPES,
+  previewOffcycle,
+  previewSupplemental,
+  SUPPLEMENTAL_TYPES,
+  transitionSpecialRun,
+  updateSpecialRun,
+} from '../services/specialPayroll.js';
 import { DEFAULT_RULE_META, DEFAULT_RULES, DEFAULT_RULES_SOURCE, evaluateOverallVerification, RULE_VERIFICATION_STATUSES, rulesFor, type RuleKey, type RuleMetaMap } from '../services/statutory.js';
 import { monthEnd, shiftMonth, todayIST } from '../utils/dates.js';
-import { badRequest, conflict, notFound } from '../utils/errors.js';
+import { badRequest, conflict, notFound, unprocessable } from '../utils/errors.js';
 import { mask } from '../utils/mask.js';
 import { dateStr, monthStr, objectId, parse, reqStr, str, z } from '../validators/common.js';
 
+export function isPayrollProcessingWindowOpen(date = todayIST()): boolean {
+  const day = Number(date.slice(8, 10));
+  return day >= 30 || day <= 2;
+}
+
+export function assertPayrollProcessingWindowOpen(date = todayIST()) {
+  if (process.env.NODE_ENV === 'test' && !process.env.ENFORCE_PAYROLL_WINDOW_IN_TEST) return;
+  if (!isPayrollProcessingWindowOpen(date)) {
+    throw unprocessable('Payroll processing is restricted to the 30th to 2nd of the month (IST) and is blocked on all other dates.');
+  }
+}
+
 /** GET /api/v1/payroll/runs */
 export const getRuns: RequestHandler = async (_req, res) => {
-  res.json({ items: await PayrollRun.find({}, { ruleSnapshot: 0 }).sort({ period: -1 }).limit(60).lean() });
+  const today = todayIST();
+  res.json({
+    items: await PayrollRun.find({ kind: 'Regular' }, { ruleSnapshot: 0 }).sort({ period: -1 }).limit(60).lean(),
+    processingWindow: { open: isPayrollProcessingWindowOpen(today), today },
+  });
 };
 
 /** POST /api/v1/payroll/runs */
 export const postRuns: RequestHandler = async (req, res) => {
+  assertPayrollProcessingWindowOpen();
   const b = parse(z.object({ period: monthStr }), req.body);
   if (b.period > todayIST().slice(0, 7)) throw badRequest('Payroll cannot be calculated for a future month.');
   res.json(await calculateRun(req, b.period));
@@ -24,11 +52,18 @@ export const postRuns: RequestHandler = async (req, res) => {
 
 /** GET /api/v1/payroll/runs/:id */
 export const getRunsById: RequestHandler = async (req, res) => {
-  const run = await PayrollRun.findById(parse(objectId, req.params.id)).lean();
+  const id = parse(objectId, req.params.id);
+  let run = await PayrollRun.findById(id).lean();
   if (!run) throw notFound('Payroll run');
+  const windowOpen = isPayrollProcessingWindowOpen();
+  if (run.status === 'Draft' && windowOpen) {
+    await calculateRun(req, run.period);
+    run = (await PayrollRun.findById(id).lean()) || run;
+  }
   const lines = await PayrollLine.find({ runId: run._id }).sort({ 'snapshot.code': 1 }).lean();
   res.json({
     run,
+    processingWindow: { open: windowOpen, today: todayIST() },
     lines: lines.map((l) => ({ ...l, snapshot: { ...(l.snapshot as any), pan: mask((l.snapshot as any)?.pan), uan: mask((l.snapshot as any)?.uan), bankAccount: mask((l.snapshot as any)?.bankAccount), esic: mask((l.snapshot as any)?.esic) } })),
   });
 };
@@ -37,6 +72,7 @@ export const getRunsById: RequestHandler = async (req, res) => {
  * POST /api/v1/payroll/runs/:id/recalculate
  */
 export const postRunsByIdRecalculate: RequestHandler = async (req, res) => {
+  assertPayrollProcessingWindowOpen();
   const run = await PayrollRun.findById(parse(objectId, req.params.id)).lean();
   if (!run) throw notFound('Payroll run');
   res.json(await calculateRun(req, run.period));
@@ -44,6 +80,7 @@ export const postRunsByIdRecalculate: RequestHandler = async (req, res) => {
 
 /** POST /api/v1/payroll/runs/:id/lock */
 export const postRunsByIdLock: RequestHandler = async (req, res) => {
+  assertPayrollProcessingWindowOpen();
   res.json(await lockRun(req, parse(objectId, req.params.id)));
 };
 
@@ -126,7 +163,12 @@ export const deleteAdjustmentsById: RequestHandler = async (req, res) => {
 /** GET /api/v1/payroll/payslips */
 export const getPayslips: RequestHandler = async (req, res) => {
   const c = ctx(req);
-  const lines = await PayrollLine.find({ employeeId: c.employeeId, status: 'Locked' }, { period: 1, grossPaise: 1, netPaise: 1, paidDays: 1 }).sort({ period: -1 }).lean();
+  const lines = await PayrollLine.find(
+    { employeeId: c.employeeId, status: { $in: ['Locked', 'Paid'] } },
+    { period: 1, kind: 1, runCode: 1, title: 1, paymentType: 1, paymentDate: 1, paymentRef: 1, grossPaise: 1, netPaise: 1, paidDays: 1 },
+  )
+    .sort({ period: -1, createdAt: -1 })
+    .lean();
   res.json({ items: lines });
 };
 
@@ -134,10 +176,272 @@ export const getPayslips: RequestHandler = async (req, res) => {
 export const getPayslipsByLineId: RequestHandler = async (req, res) => {
   const c = ctx(req);
   const l = await PayrollLine.findById(parse(objectId, req.params.lineId)).lean();
-  if (!l || l.status !== 'Locked' || (!isHR(c) && !isSelf(c, l.employeeId))) throw notFound('Payslip');
+  if (!l || !['Locked', 'Paid'].includes(l.status) || (!isHR(c) && !isSelf(c, l.employeeId))) throw notFound('Payslip');
   const snap = l.snapshot as any;
-  await audit(req, 'Payslip viewed', 'PayrollLine', l._id, { period: l.period });
+  await audit(req, 'Payslip viewed', 'PayrollLine', l._id, { period: l.period, kind: l.kind || 'Regular' });
   res.json({ ...l, snapshot: { ...snap, pan: mask(snap.pan), uan: mask(snap.uan), bankAccount: mask(snap.bankAccount), esic: mask(snap.esic) } });
+};
+
+// ---- Off-cycle & Supplemental Payroll ----
+/** GET /api/v1/payroll/special */
+export const getSpecialRuns: RequestHandler = async (req, res) => {
+  const q = parse(
+    z.object({
+      kind: z.enum(['Off-cycle', 'Supplemental']).optional(),
+      status: str(30).optional(),
+      period: str(10).optional(),
+      paymentType: str(60).optional(),
+      q: str(80).optional(),
+    }),
+    req.query,
+  );
+  const f: any = { kind: q.kind ? q.kind : { $in: ['Off-cycle', 'Supplemental'] } };
+  if (q.status) f.status = q.status;
+  if (q.period) f.period = q.period;
+  if (q.paymentType) f.paymentType = q.paymentType;
+
+  const runs = await PayrollRun.find(f, { ruleSnapshot: 0 }).sort({ createdAt: -1 }).limit(120).lean();
+  const runIds = runs.map((r) => r._id);
+  const lines = await PayrollLine.find({ runId: { $in: runIds } }, { runId: 1, employeeId: 1, snapshot: 1, grossPaise: 1, totalDeductionsPaise: 1, netPaise: 1, outstandingBalancePaise: 1 }).lean();
+
+  const linesByRun = new Map<string, any[]>();
+  for (const l of lines) {
+    const k = String(l.runId);
+    if (!linesByRun.has(k)) linesByRun.set(k, []);
+    linesByRun.get(k)!.push(l);
+  }
+
+  let items = runs.map((r: any) => {
+    const rLines = linesByRun.get(String(r._id)) || [];
+    const first = rLines[0]?.snapshot as any;
+    const employeeLabel =
+      rLines.length > 1
+        ? `${rLines.length} employees`
+        : first
+          ? `${first.name} (${first.code})`
+          : '—';
+    const deptLabel = rLines.length > 1 ? 'Multiple' : first?.dept || '—';
+    return { ...r, employeeLabel, deptLabel, employeeCount: rLines.length };
+  });
+
+  if (q.q?.trim()) {
+    const term = q.q.trim().toLowerCase();
+    items = items.filter(
+      (it: any) =>
+        String(it.runCode || '').toLowerCase().includes(term) ||
+        String(it.title || '').toLowerCase().includes(term) ||
+        String(it.employeeLabel || '').toLowerCase().includes(term) ||
+        String(it.paymentType || '').toLowerCase().includes(term),
+    );
+  }
+
+  const allSameKind = await PayrollRun.find({ kind: q.kind ? q.kind : { $in: ['Off-cycle', 'Supplemental'] } }, { status: 1, totals: 1 }).lean();
+  const summary = {
+    totalRuns: allSameKind.length,
+    totalEmployees: allSameKind.reduce((s, x: any) => s + (x.totals?.employees || 0), 0),
+    totalGrossPaise: allSameKind.reduce((s, x: any) => s + (x.totals?.gross || 0), 0),
+    pendingApproval: allSameKind.filter((x: any) => x.status === 'Pending Approval').length,
+    approved: allSameKind.filter((x: any) => x.status === 'Approved').length,
+    processing: allSameKind.filter((x: any) => x.status === 'Processing').length,
+    paid: allSameKind.filter((x: any) => x.status === 'Paid').length,
+    failed: allSameKind.filter((x: any) => x.status === 'Failed').length,
+  };
+
+  res.json({ items, summary, offcycleTypes: OFFCYCLE_TYPES, supplementalTypes: SUPPLEMENTAL_TYPES });
+};
+
+/** GET /api/v1/payroll/special/:id */
+export const getSpecialRunById: RequestHandler = async (req, res) => {
+  const id = parse(objectId, req.params.id);
+  const run = await PayrollRun.findOne({ _id: id, kind: { $in: ['Off-cycle', 'Supplemental'] } }).lean();
+  if (!run) throw notFound('Payroll run');
+  const lines = await PayrollLine.find({ runId: run._id }).sort({ 'snapshot.code': 1 }).lean();
+  res.json({
+    run,
+    lines: lines.map((l) => ({
+      ...l,
+      snapshot: {
+        ...(l.snapshot as any),
+        pan: mask((l.snapshot as any)?.pan),
+        uan: mask((l.snapshot as any)?.uan),
+        bankAccount: mask((l.snapshot as any)?.bankAccount),
+        esic: mask((l.snapshot as any)?.esic),
+      },
+    })),
+  });
+};
+
+/** POST /api/v1/payroll/special/preview-offcycle */
+export const postPreviewOffcycle: RequestHandler = async (req, res) => {
+  const b = parse(
+    z.object({
+      employeeId: objectId,
+      period: monthStr,
+      paymentType: z.enum(OFFCYCLE_TYPES),
+      basic: z.coerce.number().finite().min(0).optional(),
+      allowances: z.coerce.number().finite().min(0).optional(),
+      extraDeductions: z.coerce.number().finite().min(0).optional(),
+      applyStatutory: z.boolean().optional(),
+    }),
+    req.body,
+  );
+  res.json(
+    await previewOffcycle({
+      employeeId: b.employeeId,
+      period: b.period,
+      paymentType: b.paymentType,
+      basicPaise: b.basic !== undefined ? Math.round(b.basic * 100) : undefined,
+      allowancesPaise: b.allowances !== undefined ? Math.round(b.allowances * 100) : undefined,
+      extraDeductionsPaise: b.extraDeductions !== undefined ? Math.round(b.extraDeductions * 100) : undefined,
+      applyStatutory: b.applyStatutory,
+    }),
+  );
+};
+
+/** POST /api/v1/payroll/special/offcycle */
+export const postOffcycleRun: RequestHandler = async (req, res) => {
+  const b = parse(
+    z.object({
+      employeeId: objectId,
+      period: monthStr,
+      paymentType: z.enum(OFFCYCLE_TYPES),
+      paymentDate: dateStr,
+      basic: z.coerce.number().finite().min(0).optional(),
+      allowances: z.coerce.number().finite().min(0).optional(),
+      extraDeductions: z.coerce.number().finite().min(0).optional(),
+      applyStatutory: z.boolean().optional(),
+      reason: reqStr(500),
+      hrNotes: str(500).optional(),
+      submitForApproval: z.boolean().optional(),
+    }),
+    req.body,
+  );
+  res.status(201).json(
+    await createOffcycleRun(req, {
+      employeeId: b.employeeId,
+      period: b.period,
+      paymentType: b.paymentType,
+      paymentDate: b.paymentDate,
+      basicPaise: b.basic !== undefined ? Math.round(b.basic * 100) : undefined,
+      allowancesPaise: b.allowances !== undefined ? Math.round(b.allowances * 100) : undefined,
+      extraDeductionsPaise: b.extraDeductions !== undefined ? Math.round(b.extraDeductions * 100) : undefined,
+      applyStatutory: b.applyStatutory,
+      reason: b.reason,
+      hrNotes: b.hrNotes,
+      submitForApproval: b.submitForApproval,
+    }),
+  );
+};
+
+/** POST /api/v1/payroll/special/preview-supplemental */
+export const postPreviewSupplemental: RequestHandler = async (req, res) => {
+  const b = parse(
+    z.object({
+      employeeIds: z.array(objectId).min(1),
+      period: monthStr,
+      earningType: z.enum(SUPPLEMENTAL_TYPES),
+      amountType: z.enum(['Fixed', 'Percentage']),
+      amountValue: z.coerce.number().finite().positive('Amount must be greater than zero.'),
+      extraDeductions: z.coerce.number().finite().min(0).optional(),
+      applyTds: z.boolean().optional(),
+    }),
+    req.body,
+  );
+  res.json(
+    await previewSupplemental({
+      employeeIds: b.employeeIds,
+      period: b.period,
+      earningType: b.earningType,
+      amountType: b.amountType,
+      amountValue: b.amountValue,
+      extraDeductionsPaise: b.extraDeductions !== undefined ? Math.round(b.extraDeductions * 100) : undefined,
+      applyTds: b.applyTds,
+    }),
+  );
+};
+
+/** POST /api/v1/payroll/special/supplemental */
+export const postSupplementalRun: RequestHandler = async (req, res) => {
+  const b = parse(
+    z.object({
+      title: reqStr(150),
+      earningType: z.enum(SUPPLEMENTAL_TYPES),
+      employeeIds: z.array(objectId).min(1),
+      period: monthStr,
+      paymentDate: dateStr,
+      amountType: z.enum(['Fixed', 'Percentage']),
+      amountValue: z.coerce.number().finite().positive('Amount must be greater than zero.'),
+      extraDeductions: z.coerce.number().finite().min(0).optional(),
+      applyTds: z.boolean().optional(),
+      reason: reqStr(500),
+      hrNotes: str(500).optional(),
+      submitForApproval: z.boolean().optional(),
+    }),
+    req.body,
+  );
+  res.status(201).json(
+    await createSupplementalRun(req, {
+      title: b.title,
+      earningType: b.earningType,
+      employeeIds: b.employeeIds,
+      period: b.period,
+      paymentDate: b.paymentDate,
+      amountType: b.amountType,
+      amountValue: b.amountValue,
+      extraDeductionsPaise: b.extraDeductions !== undefined ? Math.round(b.extraDeductions * 100) : undefined,
+      applyTds: b.applyTds,
+      reason: b.reason,
+      hrNotes: b.hrNotes,
+      submitForApproval: b.submitForApproval,
+    }),
+  );
+};
+
+/** PATCH /api/v1/payroll/special/:id */
+export const patchSpecialRun: RequestHandler = async (req, res) => {
+  const id = parse(objectId, req.params.id);
+  const b = parse(
+    z.object({
+      title: reqStr(150).optional(),
+      paymentType: str(60).optional(),
+      paymentDate: dateStr.optional(),
+      reason: reqStr(500).optional(),
+      hrNotes: str(500).optional(),
+    }),
+    req.body,
+  );
+  res.json(await updateSpecialRun(req, id, b));
+};
+
+/** POST /api/v1/payroll/special/:id/:action */
+export const postSpecialRunAction: RequestHandler = async (req, res) => {
+  const id = parse(objectId, req.params.id);
+  const action = parse(z.enum(['submit', 'approve', 'reject', 'process']), req.params.action);
+  const b = parse(
+    z.object({
+      note: str(500).optional(),
+      paymentRef: str(120).optional(),
+      paymentDate: dateStr.optional(),
+      simulateFail: z.boolean().optional(),
+    }),
+    req.body || {},
+  );
+  res.json(await transitionSpecialRun(req, id, action, b));
+};
+
+/** DELETE /api/v1/payroll/special/:id */
+export const deleteSpecialRun: RequestHandler = async (req, res) => {
+  res.json(await discardSpecialRun(req, parse(objectId, req.params.id)));
+};
+
+/** GET /api/v1/payroll/history */
+export const getPayrollHistory: RequestHandler = async (req, res) => {
+  const q = parse(z.object({ kind: str(30).optional(), period: str(10).optional() }), req.query);
+  const f: any = { status: { $in: ['Locked', 'Paid', 'Approved', 'Processing', 'Pending Approval', 'Rejected', 'Failed'] } };
+  if (q.kind) f.kind = q.kind;
+  if (q.period) f.period = q.period;
+  const items = await PayrollRun.find(f, { ruleSnapshot: 0 }).sort({ createdAt: -1 }).limit(200).lean();
+  res.json({ items });
 };
 
 // ---- Statutory rule sets (effective-dated) ----
